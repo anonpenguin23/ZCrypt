@@ -274,6 +274,7 @@ impl/                     Rust workspace
   abci-node/              native CometBFT ABCI 2.0 app wrapping Node
   bridge/                 BTC↔zBTC atomic-swap bridge + live 3-node test drivers
   cli/                    reference CLI demo
+  wallet-core/            wallet library, no I/O: keys, address, scan, coin store, transfer
 chain/                    Docker consensus stacks
   docker-compose.yml            foundation node (raw RPC 127.0.0.1:36657, Caddy edge)
   validator/docker-compose.yml  joining validator (`docker compose up`; .env is the key)

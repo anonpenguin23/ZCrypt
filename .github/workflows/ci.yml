@@ -8,6 +8,8 @@
 #   * supply chain: cargo audit, cargo deny (advisories, licenses, sources, bans) on both
 #     lockfiles, npm audit on the wallet frontend;
 #   * the wallet frontend build + backend tests;
+#   * the wallet core library (impl/wallet-core) built, tested and linted on STABLE Rust, which
+#     proves it and the zcrypt-core/zcrypt-shield code under it need no nightly feature;
 #   * the Lean proofs in formal/: every proof is machine-checked again, and an axiom audit
 #     fails the build on an unfinished proof or a new axiom.
 # A newer push to the same branch or pull request cancels the run it replaces. Runs on
@@ -92,9 +94,9 @@ jobs:
               cargo test --locked -p zcrypt-core --test '*' --examples &&
               cargo test --locked -p zcrypt-abci-node &&
               cargo test --locked -p zcrypt-abci-node --features devnet
-          - name: bridge + explorer + cli
+          - name: bridge + explorer + cli + wallet core
             key: bridge
-            cmd: cargo test --locked -p zcrypt-bridge -p zcrypt-explorer -p zcrypt-cli
+            cmd: cargo test --locked -p zcrypt-bridge -p zcrypt-explorer -p zcrypt-cli -p zcrypt-wallet-core
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free runner disk space
@@ -164,6 +166,31 @@ jobs:
       - name: Clippy (wallet backend)
         working-directory: wallet/src-tauri
         run: cargo clippy --all-targets --locked -- -D warnings $CLIPPY_BASELINE
+
+  wallet-core-stable:
+    name: Wallet core (stable Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rust-toolchain.toml pins the nightly for everything else; `+stable` overrides it for
+      # these commands only. No RocksDB here: the wallet builds zcrypt-core without it.
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: impl
+          shared-key: wallet-core-stable
+      - name: Show toolchain
+        working-directory: impl
+        run: cargo +stable --version && rustc +stable --version
+      - name: Tests (stable)
+        working-directory: impl
+        run: cargo +stable test --locked -p zcrypt-wallet-core
+      - name: Clippy (stable, same ratchet)
+        working-directory: impl
+        run: cargo +stable clippy -p zcrypt-wallet-core --all-targets --locked -- -D warnings $CLIPPY_BASELINE
 
   supply-chain:
     name: Supply chain (audit, deny, npm audit)

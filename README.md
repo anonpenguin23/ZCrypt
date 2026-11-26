@@ -66,6 +66,7 @@ Download it for [macOS, Windows or Linux](https://github.com/echelonlabsresearch
 | [`impl/abci-node`](impl/abci-node) | The node binary that runs under CometBFT |
 | [`impl/bridge`](impl/bridge) | Everything that touches Bitcoin: swaps, the bridge daemons, the sale desk |
 | [`impl/explorer`](impl/explorer) | The block explorer |
+| [`impl/wallet-core`](impl/wallet-core) | A wallet library with no I/O: keys, address, node replies, scan, coin store, private transfer |
 | [`wallet`](wallet) | The desktop and phone wallet (Tauri 2 and React) |
 | [`formal`](formal) | The Lean 4 proofs |
 | [`chain`](chain) | Docker stacks: a node, a validator, and a 3-node test network |
@@ -147,5 +148,6 @@ Found a vulnerability? Email security@zcrypt.network and please don't open a pub
 | The Lean proofs and their boundary | [formal/README.md](formal/README.md) |
 | Run a node or a validator | [running.md](running.md), [chain/README-validator.md](chain/README-validator.md) |
 | The explorer | [impl/explorer/README.md](impl/explorer/README.md) |
+| Build a wallet on the library | [impl/wallet-core/README.md](impl/wallet-core/README.md) |
 
 License: [MIT](LICENSE).

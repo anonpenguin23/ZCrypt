@@ -20,7 +20,8 @@ cd impl
 cargo test --locked -p zcrypt-shield -p zcrypt-core --lib
 cargo test --locked -p zcrypt-core --tests --examples
 cargo test --locked -p zcrypt-abci-node
-cargo test --locked -p zcrypt-bridge -p zcrypt-explorer -p zcrypt-cli
+cargo test --locked -p zcrypt-bridge -p zcrypt-explorer -p zcrypt-cli -p zcrypt-wallet-core
+cargo +stable test --locked -p zcrypt-wallet-core   # the wallet core also builds on stable Rust
 
 cd wallet
 npm ci && npx tsc --noEmit && npm run build
