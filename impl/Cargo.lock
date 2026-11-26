@@ -2409,6 +2409,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "zcrypt-wallet-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bip39",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha3",
+ "thiserror",
+ "zcrypt-core",
+ "zcrypt-shield",
+ "zeroize",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"

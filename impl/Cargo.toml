@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "cli", "abci-node", "shield", "bridge", "explorer"]
+members = ["core", "cli", "abci-node", "shield", "bridge", "explorer", "wallet-core"]
 
 # Plonky3's published p3-util (0.6.1) called a then-unstable MaybeUninit slice API
 # and did not name the feature. That API is stable now; this vendored copy stays

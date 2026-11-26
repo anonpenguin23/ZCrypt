@@ -1,0 +1,24 @@
+[package]
+name = "zcrypt-wallet-core"
+# Versioned on its own (semver), not with the node: the wallet API moves at a different pace.
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "ZCrypt wallet core: keys from the recovery phrase, zc1 address, node replies, trial-decrypting scanner, coin store, plan, prove and bind-check of a private ZCRYPT transfer. No I/O."
+publish = false
+
+[dependencies]
+# No RocksDB: a wallet has no node state, and the RocksDB build does not cross-compile for
+# phones. Builds on stable Rust as well as on the pinned nightly (CI job "Wallet core (stable)").
+zcrypt-core = { path = "../core", default-features = false }
+zcrypt-shield = { path = "../shield" }
+sha3.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+thiserror = "2"
+zeroize = "1"
+
+[dev-dependencies]
+bip39.workspace = true
