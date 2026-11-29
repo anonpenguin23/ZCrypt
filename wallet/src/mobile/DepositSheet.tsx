@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fmtAsset, usdtDepositAddress, usdtInfo, type UsdtDeposit, type UsdtInfo } from "../lib/api";
+import { fmtAsset, usdtDepositAddress, usdtDepositStage, usdtInfo, type UsdtDeposit, type UsdtInfo } from "../lib/api";
 import { Banner, Icon, Segmented, Sheet, Spinner } from "./ui";
 
 /**
@@ -50,7 +50,7 @@ export default function DepositSheet({ open, onClose, onArrived }: { open: boole
 
   // While a deposit is on its way the list is refreshed more often.
   const bridgeUp = (info?.tokens.length ?? 0) > 0;
-  const waiting = !!dep?.deposits.some((x) => x.status !== "minted");
+  const waiting = !!dep?.deposits.some((x) => x.status !== "minted" && x.status !== "too_small");
   useEffect(() => {
     if (!open || !bridgeUp) return;
     loadDeposit();
@@ -112,13 +112,14 @@ export default function DepositSheet({ open, onClose, onArrived }: { open: boole
           {deposits.length > 0 && (
             <div className="m-list">
               {deposits.map((x) => {
-                const done = x.status === "minted";
+                const st = usdtDepositStage(x, coin);
+                const done = st.step === 3;
                 return (
                   <div className="m-row" key={`${x.tx}:${x.log_index}`}>
-                    <span className={`m-avatar ${done ? "ok" : "soft"}`}>{done ? <Icon name="check" size={18} stroke={2.4} /> : <Spinner />}</span>
+                    <span className={`m-avatar ${done ? "ok" : st.step === 0 ? "bad" : "soft"}`}>{done ? <Icon name="check" size={18} stroke={2.4} /> : st.step === 0 ? "!" : <Spinner />}</span>
                     <div className="grow">
-                      <div className="primary">{done ? "Arrived" : "On its way"}</div>
-                      <div className="secondary">{done ? "In this wallet" : "Waiting for Ethereum to confirm"}</div>
+                      <div className="primary">{st.title}</div>
+                      <div className="secondary">{st.step > 0 && st.step < 3 ? `Step ${st.step} of 3. ` : ""}{st.detail}</div>
                     </div>
                     <div className="end m-num">
                       <div className="primary">+{amt(x.value)}</div>

@@ -4,6 +4,7 @@ import {
   copy,
   fmtAsset,
   usdtDepositAddress,
+  usdtDepositStage,
   usdtInfo,
   usdtRedeem,
   usdtRedeemProgress,
@@ -45,9 +46,6 @@ function redeemLine(r: UsdtRedeem): { text: string; tone: "wait" | "ok" | "bad" 
   }
 }
 
-function depositLine(status: string): string {
-  return status === "minted" ? "Arrived in this wallet" : "Seen. Waiting for Ethereum to make it final (about 15 minutes)";
-}
 
 /**
  * A token on Ethereum in, its coin out, and back (USDT and zUSDT first). Deposit shows this
@@ -121,6 +119,8 @@ export default function Usdt({ active, onChanged }: { active: boolean; onChanged
 
   // The address and the lists do not depend on the token picked: they load once the bridge is there.
   const bridgeUp = (info?.tokens.length ?? 0) > 0;
+  // While a deposit is on its way the list is refreshed twice as often.
+  const waitingDep = !!dep?.deposits.some((x) => x.status !== "minted" && x.status !== "too_small");
   useEffect(() => {
     if (!active || !bridgeUp) return;
     loadDeposit();
@@ -129,9 +129,9 @@ export default function Usdt({ active, onChanged }: { active: boolean; onChanged
       for (const r of l) if (r.done) told.current.add(`r:${r.index}`);
       setRedeems(l);
     }).catch(() => {});
-    const t = setInterval(loadDeposit, 30_000);
+    const t = setInterval(loadDeposit, waitingDep ? 15_000 : 30_000);
     return () => clearInterval(t);
-  }, [active, bridgeUp, loadDeposit]);
+  }, [active, bridgeUp, waitingDep, loadDeposit]);
 
   // While a withdrawal is unfinished, move it along every 15 seconds.
   const pending = redeems.some((r) => !r.done);
@@ -288,7 +288,15 @@ export default function Usdt({ active, onChanged }: { active: boolean; onChanged
                   {deposits.map((x) => (
                     <div key={`${x.tx}:${x.log_index}`} className="usdt-row">
                       <b>{amt(x.value)} {coin}</b>
-                      <span className={x.status === "minted" ? "usdt-ok" : "usdt-wait"}>{depositLine(x.status)}</span>
+                      {(() => {
+                        const st = usdtDepositStage(x, coin);
+                        return (
+                          <span className={st.step === 3 ? "usdt-ok" : st.step === 0 ? "usdt-bad" : "usdt-wait"}>
+                            {st.step > 0 && st.step < 3 && <span className="usdt-step">Step {st.step} of 3</span>}
+                            {st.step === 3 ? "Arrived in this wallet" : st.step === 0 ? st.detail : `${st.title}. ${st.detail}`}
+                          </span>
+                        );
+                      })()}
                     </div>
                   ))}
                 </div>

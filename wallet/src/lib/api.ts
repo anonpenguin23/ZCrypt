@@ -299,9 +299,32 @@ export interface UsdtDepositSeen {
   symbol: string;
   value: number;
   block: number;
-  /** "seen" until its coin is minted, then "minted". */
+  /**
+   * "confirming" (on Ethereum, not final yet), "final" (final, the bridge has not picked it
+   * up yet), "seen" (the bridge is minting the coin), "minted", or "too_small" (below the
+   * smallest deposit: it will not arrive).
+   */
   status: string;
   note: string;
+  /** For "confirming": about how many seconds until Ethereum makes it final. */
+  eta_secs?: number;
+}
+
+/** The stage of a deposit, for both wallet shells: 1 to 3 of 3, or 0 for one that will not arrive. */
+export function usdtDepositStage(x: UsdtDepositSeen, coin: string): { step: number; title: string; detail: string } {
+  switch (x.status) {
+    case "minted":
+      return { step: 3, title: "Arrived", detail: "In this wallet" };
+    case "seen":
+    case "final":
+      return { step: 2, title: `Minting ${coin}`, detail: "Final on Ethereum. The coin is being made on ZCrypt" };
+    case "too_small":
+      return { step: 0, title: "Too small", detail: "Below the smallest deposit. It will not arrive" };
+    default: {
+      const mins = Math.max(1, Math.ceil((x.eta_secs ?? 900) / 60));
+      return { step: 1, title: "Seen on Ethereum", detail: `Waiting for Ethereum to make it final, about ${mins} min` };
+    }
+  }
 }
 export interface UsdtDeposit {
   address: string;

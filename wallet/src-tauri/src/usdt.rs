@@ -19,6 +19,14 @@ const BUILTIN_PINS: Option<&str> = option_env!("ZCRYPT_USDT_PINS");
 /// A withdrawal's burn escrow lives a day: long enough for the payout, short enough that a
 /// withdrawal nobody served is back in the wallet the next day.
 const REDEEM_TIMEOUT_BLOCKS: u64 = 86_400;
+/// How far back the deposit screen looks on Ethereum for payments the bridge has not listed
+/// yet: about two hours of blocks.
+const DEPOSIT_LOOKBACK_BLOCKS: u64 = 600;
+/// The same for a node that only answers short ranges (some free plans stop at 100 blocks):
+/// still longer than a payment takes to become final.
+const DEPOSIT_LOOKBACK_SHORT: u64 = 90;
+/// Seconds between two Ethereum blocks, for the time a payment still needs to become final.
+const ETH_BLOCK_SECS: u64 = 12;
 const NOT_AVAILABLE: &str = "USDT is not available on this network";
 
 /// One token of the bridge: the contract on Ethereum, the ticker of its coin on ZCrypt,
@@ -396,8 +404,48 @@ pub(crate) struct UsdtDeposit {
     address: String,
     watching: usize,
     sidecars: usize,
-    /// Payments the bridge has seen there: `{tx, token, symbol, ticker, value, status, note}`.
+    /// Payments there: `{tx, log_index, token, symbol, ticker, value, block, status, note,
+    /// eta_secs}`. `status` is "confirming" (on Ethereum, not final yet; `eta_secs` is about
+    /// how long that still takes), "final" (final, the bridge has not listed it yet), "seen"
+    /// (the bridge has it and is minting), "minted", or "too_small" (below the smallest
+    /// deposit: it will not arrive). The first two and the last come from this wallet's own
+    /// Ethereum node, the others from the bridge.
     deposits: serde_json::Value,
+}
+
+/// The rows for payments the bridge does not list yet. `listed` holds the `(tx, log index)`
+/// of the ones it does; `terms_of` gives a token's `(ticker, symbol, unit, smallest deposit,
+/// mint fee)`, or `None` for a token this wallet cannot price right now (its payments are
+/// left out and show up once the bridge lists them).
+fn unlisted_rows(
+    seen: &[zu::SeenTransfer],
+    fin: u64,
+    listed: &std::collections::HashSet<(String, u64)>,
+    terms_of: &mut dyn FnMut(&zu::EthAddress) -> Option<(String, String, u128, u64, u64)>,
+) -> Vec<serde_json::Value> {
+    let mut rows = vec![];
+    for t in seen {
+        let tx = hex::encode(t.tx);
+        if listed.contains(&(tx.clone(), t.log_index)) {
+            continue;
+        }
+        let Some((ticker, symbol, unit, min_amount, mint_fee)) = terms_of(&t.token) else { continue };
+        let units = t.raw / unit.max(1);
+        let credit = units.saturating_sub(mint_fee as u128);
+        let status = if units < min_amount as u128 || credit == 0 {
+            "too_small"
+        } else if t.block <= fin {
+            "final"
+        } else {
+            "confirming"
+        };
+        rows.push(serde_json::json!({
+            "tx": tx, "log_index": t.log_index, "token": hex::encode(t.token), "ticker": ticker, "symbol": symbol,
+            "value": credit.min(u64::MAX as u128) as u64, "block": t.block, "status": status, "note": "",
+            "eta_secs": t.block.saturating_sub(fin) * ETH_BLOCK_SECS,
+        }));
+    }
+    rows
 }
 
 /// This wallet's deposit address. It is shown only once enough sidecars confirm they watch
@@ -425,6 +473,30 @@ pub(crate) async fn usdt_deposit_address(state: State<'_, AppState>) -> R<UsdtDe
                 None => false,
             }
         });
+    }
+    // Payments the bridge has not listed yet, as this wallet's own Ethereum node reports
+    // them, so a payment shows up when it is made and not a quarter of an hour later. This
+    // is a progress display only; if the node cannot be asked the list is just shorter.
+    if let Some(list) = deposits.as_array_mut() {
+        let tokens: Vec<zu::EthAddress> = b.pin.tokens.iter().map(|t| t.token).collect();
+        let recent = b.client.recent_transfers(&addr, &tokens, DEPOSIT_LOOKBACK_BLOCKS).or_else(|_| b.client.recent_transfers(&addr, &tokens, DEPOSIT_LOOKBACK_SHORT));
+        if let Ok((fin, seen)) = recent {
+            let listed: std::collections::HashSet<(String, u64)> =
+                list.iter().filter_map(|d| Some((d["tx"].as_str()?.trim_start_matches("0x").to_ascii_lowercase(), d["log_index"].as_u64()?))).collect();
+            let mut cache: std::collections::HashMap<zu::EthAddress, Option<(String, String, u128, u64, u64)>> = Default::default();
+            let mut terms_of = |token: &zu::EthAddress| {
+                cache
+                    .entry(*token)
+                    .or_insert_with(|| {
+                        let pin = b.pin.tokens.iter().find(|x| x.token == *token)?;
+                        let rec = b.client.token(token).ok()?;
+                        let terms = b.client.terms(token).ok()?;
+                        Some((pin.ticker.clone(), pin.symbol.clone(), rec.unit, terms.min_amount, terms.mint_fee))
+                    })
+                    .clone()
+            };
+            list.extend(unlisted_rows(&seen, fin, &listed, &mut terms_of));
+        }
     }
     ok(UsdtDeposit { address: format!("0x{}", hex::encode(addr)), watching, sidecars: b.pin.sidecars.len(), deposits })
 }
@@ -787,6 +859,32 @@ mod tests {
         assert!(parse_receiver(&p, "0x2222222222222222222222222222222222222222").is_err());
         assert!(parse_receiver(&p, "0xdac17f958d2ee523a2206206994597c13d831ec7").is_err());
         assert!(parse_receiver(&p, "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48").is_err(), "nor any other token's contract");
+    }
+
+    /// What the deposit screen shows before the bridge lists a payment: it is waiting to be
+    /// final, final, or too small to ever arrive; one the bridge already lists is not doubled.
+    #[test]
+    fn payments_the_bridge_has_not_listed_show_their_stage() {
+        let usdt = [0x11u8; 20];
+        let other = [0x22u8; 20];
+        let t = |n: u8, token, raw: u128, block| zu::SeenTransfer { tx: [n; 32], log_index: n as u64, token, raw, block };
+        let seen = [
+            t(1, usdt, 25_000_000, 1_010), // 10 blocks from final
+            t(2, usdt, 25_000_000, 1_000), // final
+            t(3, usdt, 5_000_000, 990),    // below the smallest deposit
+            t(4, usdt, 25_000_000, 980),   // the bridge lists it already
+            t(5, other, 25_000_000, 1_005), // a token that cannot be priced now
+            t(6, usdt, 20_000_000, 1_001), // exactly the smallest deposit
+        ];
+        let listed = [(hex::encode([4u8; 32]), 4u64)].into_iter().collect();
+        let mut terms_of = |token: &zu::EthAddress| (*token == usdt).then(|| ("zUSDT".to_string(), "USDT".to_string(), 1u128, 20_000_000u64, 2_000_000u64));
+        let rows = unlisted_rows(&seen, 1_000, &listed, &mut terms_of);
+        let got: Vec<(u64, &str, u64, u64)> = rows.iter().map(|r| (r["log_index"].as_u64().unwrap(), r["status"].as_str().unwrap(), r["value"].as_u64().unwrap(), r["eta_secs"].as_u64().unwrap())).collect();
+        assert_eq!(got, vec![(1, "confirming", 23_000_000, 120), (2, "final", 23_000_000, 0), (3, "too_small", 3_000_000, 0), (6, "confirming", 18_000_000, 12)]);
+        assert_eq!(rows[0]["ticker"], "zUSDT");
+        // With no fee the whole payment is credited.
+        let mut free = |_: &zu::EthAddress| Some(("zUSDT".to_string(), "USDT".to_string(), 1u128, 20_000_000u64, 0u64));
+        assert_eq!(unlisted_rows(&seen[..1], 1_000, &listed, &mut free)[0]["value"], 25_000_000u64);
     }
 
     #[test]

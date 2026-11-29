@@ -285,7 +285,9 @@ export function installMock() {
         usdtPolls += 1;
         return { success: true, data: { address: "0x7a3F0c91E2b84d5A6C1e9B0f4D2a8E63c5B17F90", watching: 3, sidecars: 3, deposits: [
           { tx: "aa".repeat(32), log_index: 0, ticker: "zUSDT", symbol: "USDT", value: 250_000_000, block: 21_000_000, status: "minted", note: "" },
-          { tx: "bb".repeat(32), log_index: 3, ticker: "zUSDT", symbol: "USDT", value: 100_000_000, block: 21_000_400, status: usdtPolls > 2 ? "minted" : "seen", note: "" },
+          // Walks through the stages as the screen polls: seen on Ethereum, minting, arrived.
+          { tx: "bb".repeat(32), log_index: 3, ticker: "zUSDT", symbol: "USDT", value: 100_000_000, block: 21_000_400, status: usdtPolls > 4 ? "minted" : usdtPolls > 2 ? "seen" : "confirming", note: "", eta_secs: Math.max(0, 600 - usdtPolls * 240) },
+          { tx: "cc".repeat(32), log_index: 2, ticker: "zUSDT", symbol: "USDT", value: 3_000_000, block: 21_000_500, status: "too_small", note: "", eta_secs: 0 },
           { tx: "dd".repeat(32), log_index: 1, ticker: "zUSDC", symbol: "USDC", value: 60_000_000, block: 21_000_900, status: "minted", note: "" },
         ] } } satisfies Resp;
       }

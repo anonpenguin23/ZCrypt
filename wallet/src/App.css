@@ -2036,6 +2036,15 @@ details.card.guide[open] > summary {
   color: var(--color-red);
   font-weight: 600;
 }
+.usdt-step {
+  display: inline-block;
+  margin-right: 0.5rem;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
 .usdt-note {
   flex-basis: 100%;
   font-size: 0.82rem;

@@ -1245,6 +1245,18 @@ pub fn redeem_secrets(seed: &[u8; 32], index: u32) -> ([u8; 32], SecretKey) {
     (preimage, key)
 }
 
+/// A token payment to a deposit address as one Ethereum node reports it (see
+/// `Client::recent_transfers`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenTransfer {
+    pub tx: [u8; 32],
+    pub log_index: u64,
+    pub token: EthAddress,
+    /// What arrived, in the token's own units.
+    pub raw: u128,
+    pub block: u64,
+}
+
 /// A wallet's view of the bridge: the pinned contracts, the sidecars, and Ethereum nodes of
 /// its own choosing. The sidecars are asked to do work; nothing they say is believed.
 pub struct Client {
@@ -1300,6 +1312,51 @@ impl Client {
             return Err(replies.into_iter().find_map(|r| r.err()).unwrap_or_else(|| "no sidecar could be reached".into()));
         }
         Ok(ok)
+    }
+
+    /// Payments of `tokens` to the deposit address `to` in the last `lookback` Ethereum
+    /// blocks, final or not, with the number of the latest final block. From the first of
+    /// the wallet's nodes that answers. This is for showing progress only: nothing is minted
+    /// or paid on its word, and a payment in a block that is not final can still disappear.
+    pub fn recent_transfers(&self, to: &EthAddress, tokens: &[EthAddress], lookback: u64) -> Result<(u64, Vec<SeenTransfer>), String> {
+        let mut last = "the wallet has no Ethereum node".to_string();
+        for eth in &self.eth {
+            let read = || -> Result<(u64, Vec<SeenTransfer>), String> {
+                let latest = eth.latest_block()?;
+                let (fin, _) = eth.finalized()?;
+                let mut padded = [0u8; 32];
+                padded[12..].copy_from_slice(to);
+                let logs = eth.logs(json!({
+                    "fromBlock": format!("0x{:x}", latest.saturating_sub(lookback)),
+                    "toBlock": format!("0x{latest:x}"),
+                    "address": tokens.iter().map(|t| hex0x(t)).collect::<Vec<_>>(),
+                    "topics": [hex0x(&transfer_topic()), Value::Null, hex0x(&padded)],
+                }))?;
+                let mut out = vec![];
+                for l in logs {
+                    if l["removed"].as_bool() == Some(true) {
+                        continue;
+                    }
+                    let token: EthAddress = unhex(&l["address"])?.try_into().map_err(|_| "a log without a token address".to_string())?;
+                    let data = unhex(&l["data"])?;
+                    // A token that is not one of ours, or an amount no coin could hold, is not shown.
+                    let (true, Ok(raw)) = (tokens.contains(&token) && data.len() == 32, u128_of(&data)) else { continue };
+                    out.push(SeenTransfer {
+                        tx: unhex(&l["transactionHash"])?.try_into().map_err(|_| "a log without a transaction hash".to_string())?,
+                        log_index: hex_u64(&l["logIndex"])?,
+                        token,
+                        raw,
+                        block: hex_u64(&l["blockNumber"])?,
+                    });
+                }
+                Ok((fin, out))
+            };
+            match read() {
+                Ok(v) => return Ok(v),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     /// Deposits the sidecars have seen for `recipient`, from the first sidecar that answers.
