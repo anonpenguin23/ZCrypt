@@ -244,7 +244,7 @@ struct RewardKey {
 const LEGACY_IDX: u32 = u32::MAX;
 
 /// The scan account an escrow record's index names: the main account for [`LEGACY_IDX`].
-fn escrow_account<'a>(keys: &'a ScanKeys, index: u32) -> Option<&'a Account> {
+fn escrow_account(keys: &ScanKeys, index: u32) -> Option<&Account> {
     if index == LEGACY_IDX {
         return keys.accounts.first().map(|(_, a)| a);
     }
