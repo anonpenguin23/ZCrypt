@@ -160,6 +160,9 @@ struct DepositRec {
     note: String,
     #[serde(default)]
     swept: bool,
+    /// When this sidecar saw it minted (unix seconds). The turn to sweep is counted from here.
+    #[serde(default)]
+    minted_at: u64,
     /// Not found by this sidecar's own scan: verified when another sidecar asked for a
     /// signature, or when the books needed it. It is minted, swept and counted like any other.
     #[serde(default)]
@@ -180,6 +183,7 @@ impl DepositRec {
             status: "seen".into(),
             note: String::new(),
             swept: false,
+            minted_at: 0,
             cosigned: false,
         }
     }
@@ -205,6 +209,10 @@ struct RedeemRec {
     amount: String,
     #[serde(default)]
     preimage: String,
+    /// When a wallet handed this sidecar the secret (unix seconds). The turn to collect the
+    /// payout is counted from here.
+    #[serde(default)]
+    preimage_at: u64,
     /// An Ethereum block in which the payout was not collected yet (the block it was locked
     /// in, or one in which it still read locked). Its claim event is searched from here.
     #[serde(default)]
@@ -336,6 +344,9 @@ struct Settings {
     halt_path: PathBuf,
     payout_window: u64,
     takeover_secs: u64,
+    /// The same wait for an Ethereum transaction (a lock, a payout, a sweep, a release). It
+    /// is longer, so the first sidecar's transaction is mined before the next one's turn.
+    eth_takeover_secs: u64,
     log_chunk: u64,
     reserve: EthAddress,
     claim_search_blocks: u64,
@@ -397,6 +408,8 @@ struct App {
     vetted: Vetted,
     /// When this sidecar first saw each payout past its expiry (for taking turns to cancel).
     expired_seen: Mutex<std::collections::HashMap<String, u64>>,
+    /// When this sidecar first found each payout ready to be locked, by escrow id.
+    lock_ready: Mutex<std::collections::HashMap<String, u64>>,
     /// The watched deposit addresses. Never taken while `state` is held.
     regs: Mutex<Regs>,
     /// When registrations are next looked through for ones to drop.
@@ -633,10 +646,14 @@ impl App {
     /// per item, so they do not all pay for the same transaction, and any of them takes over
     /// when the first does nothing.
     fn my_turn(&self, key: &[u8], since: u64) -> bool {
-        let n = self.signers.max(1);
-        let first = key.first().copied().unwrap_or(0) as u64 % n;
-        let place = (self.place + n - first) % n;
-        now() >= since + place * self.set.takeover_secs
+        now() >= since + turn_slot(key, self.place, self.signers) * self.set.takeover_secs
+    }
+
+    /// The same for an Ethereum transaction. `since` has to be the moment the transaction
+    /// became possible, as this sidecar saw it: counted from any earlier moment, every
+    /// sidecar's wait is already over when the work appears, and they all send at once.
+    fn my_turn_eth(&self, key: &[u8], since: u64) -> bool {
+        now() >= since + turn_slot(key, self.place, self.signers) * self.set.eth_takeover_secs
     }
 
     fn post_peers(&self, path: &str, body: &Value, want: usize) -> Vec<Value> {
@@ -726,6 +743,7 @@ impl App {
                 match outcome {
                     Ok(true) => {
                         rec.status = "minted".into();
+                        rec.minted_at = now();
                         rec.note.clear();
                         println!("[usdt] deposit {key}: minted");
                     }
@@ -812,7 +830,8 @@ impl App {
                 if side.eth.balance_of(&token, &addr, latest)?.iter().all(|b| *b == 0) {
                     return Ok(true);
                 }
-                if !self.my_turn(&tx, d.first_seen) {
+                // Counted from the mint: the sweep was not possible before it.
+                if !self.my_turn_eth(&tx, d.minted_at) {
                     return Ok(false);
                 }
                 let recipient = side.recipient_of(&addr).ok_or("no recipient for that deposit address")?;
@@ -876,12 +895,15 @@ impl App {
         if existing.state != 0 {
             return Ok(Some((existing.expiry, existing.token, existing.amount)));
         }
-        if !self.my_turn(&id, r.requested) {
-            return Ok(None);
-        }
         let (_, fin_time) = side.eth.finalized()?;
         let expiry = fin_time + self.set.payout_window;
         let ap = side.approve_payout(&self.zc, &id, &to, expiry, &auth)?;
+        // One sidecar sends the lock. The turn is counted from when this one first found
+        // the payout approvable, which can be long after it was requested.
+        let ready = *self.lock_ready.lock().unwrap().entry(key.to_string()).or_insert_with(now);
+        if !self.my_turn_eth(&id, ready) {
+            return Ok(None);
+        }
         let (amount, hashlock) = (ap.amount, ap.hashlock);
         let mut sigs = vec![ap.sig];
         let signers = vault.signers()?;
@@ -997,6 +1019,12 @@ impl App {
                             }
                         }
                         if let Some(pre) = pre.filter(|pre| htlc_hashlock(pre) == p.hashlock) {
+                            // One sidecar collects: a second claim of the same payout only
+                            // reverts and costs gas. Close to the expiry nobody waits.
+                            let urgent = fin_time + 2 * self.set.eth_takeover_secs * self.signers.max(1) >= p.expiry;
+                            if fin_time < p.expiry && !urgent && !self.my_turn_eth(&id, r.preimage_at) {
+                                return Ok(None);
+                            }
                             if fin_time < p.expiry {
                                 side.eth.send(&self.relayer, Some(&side.cfg.vault), &claim_calldata(&id, &pre))?;
                                 println!("[usdt] redeem {key}: paid out on Ethereum");
@@ -1007,7 +1035,7 @@ impl App {
                             // One sidecar at a time: three cancelling the same payout would
                             // each wait a block, and two of them for nothing.
                             let seen = *self.expired_seen.lock().unwrap().entry(key.clone()).or_insert_with(now);
-                            if !self.my_turn(&id, seen) {
+                            if !self.my_turn_eth(&id, seen) {
                                 return Ok(None);
                             }
                             side.eth.send(&self.relayer, Some(&side.cfg.vault), &cancel_calldata(&id))?;
@@ -1169,7 +1197,7 @@ impl App {
                 let bal = wide(&side.eth.balance_of(&t.token, &side.cfg.vault, latest)?)?;
                 let reserved = Vault { eth: &side.eth, at: side.cfg.vault }.token(&t.token, None)?.map(|x| x.reserved).unwrap_or(0);
                 // Wait for a tenth over the cap, so this is not a transaction per deposit.
-                if bal.saturating_sub(reserved) > t.hot_cap + t.hot_cap / 10 && self.my_turn(&latest.to_le_bytes(), 0) {
+                if bal.saturating_sub(reserved) > t.hot_cap + t.hot_cap / 10 && turn_slot(&(latest / 50).to_le_bytes(), self.place, self.signers) == 0 {
                     side.eth.send(&self.relayer, Some(&side.cfg.vault), &skim_calldata(&t.token))?;
                     println!("[usdt] token 0x{}: vault skimmed to the reserve", hex::encode(t.token));
                 }
@@ -1487,6 +1515,9 @@ impl App {
                 }
                 let mut st = self.state.lock().unwrap();
                 let rec = st.redeems.entry(hex::encode(id)).or_insert_with(|| RedeemRec { to: hex::encode(p.to), token: hex::encode(p.token), amount: p.amount.to_string(), expiry: p.expiry, ..RedeemRec::new("locked") });
+                if rec.preimage != hex::encode(pre) || rec.preimage_at == 0 {
+                    rec.preimage_at = now();
+                }
                 rec.preimage = hex::encode(pre);
                 if rec.status == "requested" {
                     rec.status = "locked".into();
@@ -1513,6 +1544,14 @@ impl App {
             _ => (404, json!({ "error": "not found" })),
         }
     }
+}
+
+/// How many waits sidecar `place` of `signers` sits out before it acts on `key`: 0 for the
+/// one that goes first, then 1, 2, and so on. Every sidecar gets a different number.
+fn turn_slot(key: &[u8], place: u64, signers: u64) -> u64 {
+    let n = signers.max(1);
+    let first = key.first().copied().unwrap_or(0) as u64 % n;
+    (place % n + n - first) % n
 }
 
 fn recover_address(digest: &[u8; 32], sig: &[u8; 65]) -> Option<EthAddress> {
@@ -1699,6 +1738,7 @@ fn main() {
             state_path,
             payout_window: num("USDT_PAYOUT_WINDOW_SECS", 21_600),
             takeover_secs: num("USDT_TAKEOVER_SECS", 90),
+            eth_takeover_secs: num("USDT_ETH_TAKEOVER_SECS", num("USDT_TAKEOVER_SECS", 90) * 2),
             log_chunk: num("USDT_LOG_CHUNK", 500).max(1),
             reserve,
             claim_search_blocks: num("USDT_CLAIM_SEARCH_BLOCKS", 60_000),
@@ -1722,6 +1762,7 @@ fn main() {
         short_ticks: Mutex::new(Default::default()),
         vetted,
         expired_seen: Mutex::new(Default::default()),
+        lock_ready: Mutex::new(Default::default()),
         regs: Mutex::new(regs),
         reg_sweep_at: Mutex::new(0),
         rules_halt,
@@ -1768,5 +1809,33 @@ fn main() {
     loop {
         app.tick();
         std::thread::sleep(poll);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_slot;
+
+    #[test]
+    fn every_sidecar_gets_a_different_turn() {
+        for signers in 1..=5u64 {
+            for first_byte in 0..=255u8 {
+                let key = [first_byte, 7, 7];
+                let mut slots: Vec<u64> = (0..signers).map(|place| turn_slot(&key, place, signers)).collect();
+                // Exactly one goes first, and no two share a wait.
+                assert_eq!(slots.iter().filter(|s| **s == 0).count(), 1, "signers {signers}, key {first_byte}");
+                slots.sort_unstable();
+                assert_eq!(slots, (0..signers).collect::<Vec<_>>(), "signers {signers}, key {first_byte}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_turn_moves_with_the_item() {
+        // With three signers, each of them goes first for some item.
+        let firsts: std::collections::BTreeSet<u64> = (0..=255u8).map(|b| (0..3).find(|p| turn_slot(&[b], *p, 3) == 0).unwrap()).collect();
+        assert_eq!(firsts.len(), 3);
+        // An empty key and no signers do not panic.
+        assert_eq!(turn_slot(&[], 0, 0), 0);
     }
 }
