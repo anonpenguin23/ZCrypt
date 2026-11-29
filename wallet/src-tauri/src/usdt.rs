@@ -195,9 +195,30 @@ pub(crate) struct UsdtRedeemRec {
     fee: u64,
     #[serde(default)]
     unit: String,
+    /// The Ethereum transaction that paid it out (64 hex), once found, and how often it
+    /// has been looked for.
+    #[serde(default)]
+    eth_tx: Option<String>,
+    /// The Ethereum transaction that set the payout aside at the vault (64 hex), once found.
+    #[serde(default)]
+    eth_lock_tx: Option<String>,
+    #[serde(default)]
+    eth_tx_tries: u32,
 }
 
+/// How often a paid withdrawal's Ethereum transaction is looked for before giving up.
+const ETH_TX_TRIES: u32 = 4;
+
 impl UsdtRedeemRec {
+    fn wants_eth_tx(&self) -> bool {
+        match self.status.as_str() {
+            "paid" => self.eth_tx.is_none() && self.eth_tx_tries < ETH_TX_TRIES,
+            // Set aside at the vault and not paid yet: that transaction exists and is final.
+            "locked" | "collecting" => self.eth_lock_tx.is_none(),
+            _ => false,
+        }
+    }
+
     fn done(&self) -> bool {
         matches!(self.status.as_str(), "paid" | "refunded")
     }
@@ -220,6 +241,12 @@ pub(crate) struct UsdtRedeemView {
     ticker: String,
     symbol: String,
     decimals: u32,
+    /// The Ethereum transaction that paid it out (64 hex), or empty while it is not known.
+    eth_tx: String,
+    /// The Ethereum transaction that set the payout aside (64 hex), or empty.
+    eth_lock_tx: String,
+    /// It is paid and its Ethereum transaction is still being looked for.
+    eth_tx_pending: bool,
 }
 
 fn view(r: &UsdtRedeemRec) -> UsdtRedeemView {
@@ -237,6 +264,9 @@ fn view(r: &UsdtRedeemRec) -> UsdtRedeemView {
         timeout_height: r.zc_timeout,
         started_at: r.started_at,
         done: r.done(),
+        eth_tx: r.eth_tx.clone().unwrap_or_default(),
+        eth_lock_tx: r.eth_lock_tx.clone().unwrap_or_default(),
+        eth_tx_pending: r.status == "paid" && r.wants_eth_tx(),
     }
 }
 
@@ -364,6 +394,8 @@ pub(crate) struct UsdtInfo {
     redeem_fee: u64,
     /// Spendable coins of this token in this wallet, base units.
     balance: u64,
+    /// The Ethereum network the bridge is on (1 is mainnet), for links to a transaction.
+    eth_chain_id: u64,
 }
 
 /// Whether the bridge exists on this network, the tokens it offers, and the terms of one
@@ -395,6 +427,7 @@ pub(crate) async fn usdt_info(token: Option<String>, state: State<'_, AppState>)
         mint_fee: t.terms.mint_fee,
         redeem_fee: t.terms.redeem_fee,
         balance,
+        eth_chain_id: b.pin.eth_chain_id,
     })
 }
 
@@ -584,6 +617,9 @@ pub(crate) fn usdt_redeem_impl(amount: &str, to: &str, token: Option<&str>, stat
             decimals: t.decimals,
             fee: t.terms.redeem_fee,
             unit: t.unit.to_string(),
+            eth_tx: None,
+            eth_lock_tx: None,
+            eth_tx_tries: 0,
         });
         // The secret is what releases the payout: it must be on disk BEFORE the burn.
         save_now(state, w, "withdraw USDT")?;
@@ -703,6 +739,30 @@ pub(crate) fn usdt_redeem_progress_impl(state: &State<AppState>) -> Result<Vec<U
                 Ok(())
             })?;
         }
+    }
+    // The Ethereum transactions of a withdrawal, for the links in History: the one that set
+    // the payout aside while it waits, and the one that paid it.
+    let paid: Vec<UsdtRedeemRec> = with_wallet(state, |w| Ok(w.usdt_redeems.iter().filter(|r| r.wants_eth_tx()).cloned().collect()))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    for r in paid {
+        let Some(id) = r.escrow_id_hex.as_deref().and_then(parse_hex32) else { continue };
+        // From when it was started to now, and at most a week back.
+        let lookback = (now.saturating_sub(r.started_at) / ETH_BLOCK_SECS + 600).min(50_400);
+        let (lock_tx, paid_tx) = b.client.payout_txs(&id, lookback, 1_000).unwrap_or((None, None));
+        with_wallet(state, |w| {
+            if let Some(x) = w.usdt_redeems.iter_mut().find(|x| x.index == r.index) {
+                if x.status == "paid" {
+                    x.eth_tx_tries += 1;
+                }
+                if let Some(tx) = lock_tx {
+                    x.eth_lock_tx = Some(hex::encode(tx));
+                }
+                if let Some(tx) = paid_tx {
+                    x.eth_tx = Some(hex::encode(tx));
+                }
+            }
+            Ok(())
+        })?;
     }
     with_wallet(state, |w| Ok(w.usdt_redeems.iter().rev().map(view).collect()))
 }

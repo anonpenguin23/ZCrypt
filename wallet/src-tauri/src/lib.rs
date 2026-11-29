@@ -238,8 +238,18 @@ struct RewardKey {
     legacy: bool,
 }
 
-/// Sentinel index the block scanner uses for the main account's legacy reward address.
+/// Sentinel index the block scanner uses for the main account's legacy reward address,
+/// and for an escrow whose coin goes to the main account (a token bridge deposit is minted
+/// to the wallet's main address, which has no HD index).
 const LEGACY_IDX: u32 = u32::MAX;
+
+/// The scan account an escrow record's index names: the main account for [`LEGACY_IDX`].
+fn escrow_account<'a>(keys: &'a ScanKeys, index: u32) -> Option<&'a Account> {
+    if index == LEGACY_IDX {
+        return keys.accounts.first().map(|(_, a)| a);
+    }
+    keys.accounts.iter().find(|(i, _)| *i == Some(index)).map(|(_, a)| a)
+}
 
 /// An HTLC escrow one of our keys is party to, recorded from the chain so the coin a
 /// claim or an expiry re-materializes can be reconstructed locally (no node query).
@@ -424,6 +434,10 @@ struct PendingRedeemRec {
     /// Next ZC height the escrow-id recovery scan reads (see `recover_redeem_escrow_id`).
     #[serde(default)]
     id_scan_cursor: i64,
+    /// The Bitcoin address the BTC is paid to when the user sent zBTC to one (Send). `None`
+    /// pays a fresh address of this wallet. A record rebuilt from the seed has none.
+    #[serde(default)]
+    payout_to: Option<String>,
 }
 
 /// A secret the wallet must hand to the user and that lives NOWHERE else (a bearer token, a
@@ -4782,7 +4796,7 @@ fn stamp_opening(
     opened: &mut std::collections::HashMap<(String, String), Coin>,
 ) {
     let Some(note) = note else { return };
-    let Some((_, acct)) = keys.accounts.iter().find(|(i, _)| *i == Some(rec.index)) else { return };
+    let Some(acct) = escrow_account(keys, rec.index) else { return };
     let Some(coin) = coin_from_note(acct, note) else { return };
     rec.blind_hex = blind_to_hex(&coin.blind);
     opened.insert((rec.id_hex.clone(), rec.role.clone()), coin);
@@ -5005,7 +5019,10 @@ fn scan_pass(
                         if pl.len() >= 120 {
                             let claim_pk: [u8; 64] = pl[56..120].try_into().unwrap();
                             if let Some(&i) = keys.by_pk.get(&claim_pk) {
-                                if let Some(idx) = pk_at(i) {
+                                // The main account (position 0) has no HD index: a token
+                                // bridge deposit is minted to it. Random-seed accounts are
+                                // never the claimer of a mint.
+                                if let Some(idx) = pk_at(i).or((i == 0).then_some(LEGACY_IDX)) {
                                     let asset = u64::from_le_bytes(pl[0..8].try_into().unwrap());
                                     let value = u64::from_le_bytes(pl[8..16].try_into().unwrap());
                                     let mut lock = [0u8; 32];
@@ -5029,7 +5046,7 @@ fn scan_pass(
                                         blind_hex: String::new(),
                                     };
                                     stamp_opening(&mut rec, keys, note.as_deref(), &mut opened);
-                                    seen_idx(&mut out, Some(idx));
+                                    seen_idx(&mut out, pk_at(i));
                                     record_escrow(&mut escrows, &mut out.escrows, rec);
                                 }
                             }
@@ -5110,9 +5127,7 @@ fn scan_pass(
                         let coin = if let Some(coin) = from_note {
                             Some(coin)
                         } else if let Some(blind) = blind_from_hex(&rec.blind_hex) {
-                            keys.accounts.iter().find(|(i, _)| *i == Some(rec.index)).map(|(_, acct)| {
-                                acct.htlc_coin(settled_value(rec.value, rec.spv), rec.asset_id, blind)
-                            })
+                            escrow_account(keys, rec.index).map(|acct| acct.htlc_coin(settled_value(rec.value, rec.spv), rec.asset_id, blind))
                         } else {
                             None
                         };
@@ -5224,6 +5239,7 @@ fn reconcile_escrow_states(state: &State<AppState>, url: &str) -> Vec<String> {
                     burn_error: None,
                     claim_error: None,
                     id_scan_cursor: 0,
+                    payout_to: None,
                 });
                 notes.push(format!("rebuilt the redeem record for burn escrow {} from the seed", short(&e.id_hex)));
                 Ok(())
@@ -5238,9 +5254,15 @@ fn reconcile_escrow_states(state: &State<AppState>, url: &str) -> Vec<String> {
         let _ = with_wallet(state, |w| {
             let mut did_credit = false;
             if credit {
-                let acct = w.key_at(e.index);
+                let derived;
+                let acct: &Account = if e.index == LEGACY_IDX {
+                    &w.account
+                } else {
+                    derived = w.key_at(e.index);
+                    &derived
+                };
                 let built = if !enc_note.is_empty() {
-                    coin_from_note(&acct, &enc_note)
+                    coin_from_note(acct, &enc_note)
                 } else {
                     blind_from_hex(&e.blind_hex).map(|b| acct.htlc_coin(settled_value(e.value, e.spv), e.asset_id, b))
                 };
@@ -10056,15 +10078,18 @@ async fn bridge_mature(state: State<'_, AppState>) -> R<String> {
 /// self-contained atomic swap. Returns the zBTC actually redeemed (which may be a hair
 /// under the request, since every round burns a 0.0001 zBTC fee).
 #[tauri::command]
-async fn swap_redeem_btc(btc: String, window: tauri::Window, state: State<'_, AppState>) -> R<u64> {
+async fn swap_redeem_btc(btc: String, to: Option<String>, window: tauri::Window, state: State<'_, AppState>) -> R<u64> {
     let progress = |pct: u8, phase: &str| {
         let _ = window.emit("swap-progress", serde_json::json!({ "percent": pct, "phase": phase }));
     };
-    swap_redeem_btc_impl(&btc, &progress, &state).and_then(ok)
+    let to = to.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+    swap_redeem_btc_impl(&btc, to.as_deref(), &progress, &state).and_then(ok)
 }
 
 /// The redeem flow without the Tauri window (the live test drives it directly).
-fn swap_redeem_btc_impl(btc: &str, progress: &dyn Fn(u8, &str), state: &State<AppState>) -> Result<u64, String> {
+/// `payout_to`: a Bitcoin address to pay the BTC to (a zBTC send to a Bitcoin address), or
+/// `None` for a fresh address of this wallet.
+fn swap_redeem_btc_impl(btc: &str, payout_to: Option<&str>, progress: &dyn Fn(u8, &str), state: &State<AppState>) -> Result<u64, String> {
     let want_total = parse_decimal_units(btc, 8)?;
     if want_total == 0 {
         return Err("enter a zBTC amount to redeem".to_string());
@@ -10078,6 +10103,10 @@ fn swap_redeem_btc_impl(btc: &str, progress: &dyn Fn(u8, &str), state: &State<Ap
     let zc = zc_client(state)?;
     let asset = zbtc_asset(&zc)?;
     let net = alice_bk.network();
+    // A wrong address is refused before anything is burned.
+    if let Some(a) = payout_to {
+        zcrypt_bridge::parse_address(a, net).map_err(|e| format!("that is not a Bitcoin address for this network: {e}"))?;
+    }
     let zc_tip_now = zc.height()?;
     // M11: everything that could leave zBTC burned with nobody to pay BTC is checked BEFORE
     // the burn: an operator reserve key must exist on-chain, the amount must be one the
@@ -10155,6 +10184,7 @@ fn swap_redeem_btc_impl(btc: &str, progress: &dyn Fn(u8, &str), state: &State<Ap
             burn_error: None,
             claim_error: None,
             id_scan_cursor: 0,
+            payout_to: payout_to.map(|a| a.to_string()),
         });
         // The preimage is what claims the operator's BTC: it must be on disk BEFORE the burn.
         save_now(state, w, "redeem zBTC")?;
@@ -10262,7 +10292,10 @@ fn swap_redeem_btc_impl(btc: &str, progress: &dyn Fn(u8, &str), state: &State<Ap
         progress(50, "Still waiting for the operator's Bitcoin lock…");
     };
     progress(80, "Claiming your BTC (revealing the preimage)…");
-    let alice_dest = alice_dest()?;
+    let alice_dest = match payout_to {
+        Some(a) => zcrypt_bridge::parse_address(a, net)?,
+        None => alice_dest()?,
+    };
     let txid = match bswap::redeem_user_claim(alice_bk.as_ref(), &alice_key, &utxo, &preimage, &alice_dest) {
         Ok(t) => t,
         Err(e) => {
@@ -10921,7 +10954,10 @@ fn resume_pending_redeems(state: &State<AppState>, notes: &mut Vec<String>) -> R
                             notes.push(format!("redeem #{}: the operator's BTC lock is visible; {why}", r.index));
                             continue;
                         }
-                        let dest = dest()?;
+                        let dest = match &r.payout_to {
+                            Some(a) => zcrypt_bridge::parse_address(a, net)?,
+                            None => dest()?,
+                        };
                         match bswap::redeem_user_claim(alice_bk.as_ref(), &alice_key, &utxo, &preimage, &dest) {
                             Ok(txid) => {
                                 notes.push(format!("redeem #{}: claimed the operator's BTC ({txid})", r.index));
@@ -11059,6 +11095,8 @@ struct PendingRedeemView {
     burn_error: Option<String>,
     claim_error: Option<String>,
     started: u64,
+    /// The Bitcoin address being paid, when the zBTC was sent to one.
+    payout_to: Option<String>,
 }
 
 /// The wallet's in-flight zBTC→BTC redeems (for the Bridge tab's pending list).
@@ -11077,6 +11115,7 @@ async fn list_pending_redeems(state: State<'_, AppState>) -> R<Vec<PendingRedeem
             burn_error: r.burn_error.clone(),
             claim_error: r.claim_error.clone(),
             started: r.started,
+            payout_to: r.payout_to.clone(),
         })
         .collect())
 }
@@ -12369,7 +12408,7 @@ mod live_3node {
                     }
                 })
             };
-            let redeemed = swap_redeem_btc_impl("0.05", &no_progress, &carol.st()).expect("redeem 0.05");
+            let redeemed = swap_redeem_btc_impl("0.05", None, &no_progress, &carol.st()).expect("redeem 0.05");
             assert_eq!(redeemed, 5_000_000);
             let h = v(wallet_health(carol.st())).expect("health");
             assert_eq!(h.pending_redeems, 0, "the redeem record is closed after the claim");

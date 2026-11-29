@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
-import { call, fmt, trunc, copySensitive, clearSensitiveClipboard, noteActivity, LOCKED_EVENT, type RewardNotice } from "./lib/api";
+import { call, fmt, fmtAsset, trunc, copySensitive, clearSensitiveClipboard, noteActivity, LOCKED_EVENT, usdtRedeemProgress, usdtRedeems, type RewardNotice } from "./lib/api";
 import { listen } from "@tauri-apps/api/event";
 import Balance from "./components/Balance";
 import Send from "./components/Send";
@@ -7,11 +7,11 @@ import Receive from "./components/Receive";
 import History from "./components/History";
 import Mint from "./components/Mint";
 import Rewards from "./components/Rewards";
-import Bridge from "./components/Bridge";
+import AssetSwap from "./components/AssetSwap";
 import Buy from "./components/Buy";
 import Settings from "./components/Settings";
 
-type Tab = "balance" | "buy" | "receive" | "send" | "history" | "mint" | "rewards" | "bridge" | "settings";
+type Tab = "balance" | "buy" | "receive" | "send" | "history" | "mint" | "rewards" | "swap" | "settings";
 type Mode = "loading" | "choose" | "create" | "restore" | "seed" | "unlock" | "ready";
 
 interface Toast {
@@ -152,6 +152,45 @@ export default function App() {
       window.removeEventListener("zc-secrets", onSaved);
     };
   }, [mode, pollHealth]);
+
+  // Transfers to other chains finish in steps the wallet takes itself, whatever tab is open:
+  // a withdrawal to Ethereum is moved along, and fresh zBTC is helped to become spendable.
+  useEffect(() => {
+    if (mode !== "ready") return;
+    let stepping = false;
+    const told = new Set<number>();
+    let first = true;
+    const tick = async () => {
+      if (stepping) return;
+      stepping = true;
+      try {
+        let list = await usdtRedeems();
+        // Withdrawals that had finished before the wallet opened are not news.
+        if (first) list.filter((r) => r.done).forEach((r) => told.add(r.index));
+        first = false;
+        if (list.some((r) => !r.done || r.eth_tx_pending)) list = await usdtRedeemProgress();
+        for (const r of list) {
+          if (r.status === "paid" && !told.has(r.index)) {
+            told.add(r.index);
+            toast("Withdrawal paid", `${fmtAsset(r.receive, r.decimals || 6)} ${r.symbol || "USDT"} sent to ${trunc(r.to, 8, 6)}`);
+            void refresh();
+          }
+        }
+      } catch {
+        /* no token bridge on this network, or locked */
+      }
+      try {
+        const s = await call<{ zbtc_maturing: number }>("bridge_status", { withBtc: false });
+        if ((s.zbtc_maturing ?? 0) > 0) await call<string>("bridge_mature");
+      } catch {
+        /* best effort */
+      }
+      stepping = false;
+    };
+    void tick();
+    const t = setInterval(tick, 15_000);
+    return () => clearInterval(t);
+  }, [mode, toast, refresh]);
 
   async function dismissSecret(id: number) {
     try {
@@ -403,7 +442,7 @@ export default function App() {
   }
 
   // ---------- main app ----------
-  const tabs: Tab[] = ["balance", "buy", "send", "receive", "mint", "rewards", "bridge", "history", "settings"];
+  const tabs: Tab[] = ["balance", "buy", "send", "receive", "swap", "history", "mint", "rewards", "settings"];
   return (
     <div className="app">
       <header className="header">
@@ -485,10 +524,13 @@ export default function App() {
             incoming={incoming[0] ?? ""}
             onConsumed={() => setIncoming((q) => q.slice(1))}
             onReceived={() => { refresh(); }}
+            active={tab === "receive"}
+            onHistory={() => setTab("history")}
+            onChanged={(m) => { refresh(); toast("Done", m); }}
           />
         </div>
         <div style={{ display: tab === "send" ? "block" : "none" }}>
-          <Send active={tab === "send"} onSent={refresh} toast={toast} />
+          <Send active={tab === "send"} onSent={refresh} onHistory={() => setTab("history")} toast={toast} />
         </div>
         <div style={{ display: tab === "history" ? "block" : "none" }}>
           <History active={tab === "history"} />
@@ -499,8 +541,11 @@ export default function App() {
         <div style={{ display: tab === "rewards" ? "block" : "none" }}>
           <Rewards active={tab === "rewards"} onClaimed={(a) => { refresh(); toast("Rewards Claimed", `+${fmt(a)} ZCRYPT now spendable`); }} />
         </div>
-        <div style={{ display: tab === "bridge" ? "block" : "none" }}>
-          <Bridge active={tab === "bridge"} onSwapped={(m) => { refresh(); toast("Swap Complete", m); }} />
+        <div style={{ display: tab === "swap" ? "block" : "none" }}>
+          <h2 className="view-title">Swap</h2>
+          <div className="card" style={{ maxWidth: 620, margin: "0 auto" }}>
+            <AssetSwap active={tab === "swap"} />
+          </div>
         </div>
         <div style={{ display: tab === "settings" ? "block" : "none" }}>
           <Settings />

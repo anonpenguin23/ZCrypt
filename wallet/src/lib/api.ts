@@ -291,6 +291,15 @@ export interface UsdtInfo {
   mint_fee: number;
   redeem_fee: number;
   balance: number;
+  /** The Ethereum network the bridge is on (1 is mainnet). */
+  eth_chain_id?: number;
+}
+/** The page of one Ethereum transaction on Etherscan, or "" on a network it does not cover. */
+export function etherscanTx(tx: string, chainId?: number): string {
+  const hex = tx.replace(/^0x/i, "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) return "";
+  const host = chainId === 1 ? "etherscan.io" : chainId === 11155111 ? "sepolia.etherscan.io" : "";
+  return host ? `https://${host}/tx/0x${hex}` : "";
 }
 export interface UsdtDepositSeen {
   tx: string;
@@ -347,6 +356,12 @@ export interface UsdtRedeem {
   ticker: string;
   symbol: string;
   decimals: number;
+  /** The Ethereum transaction that paid it out (64 hex), or "" while it is not known. */
+  eth_tx?: string;
+  /** The Ethereum transaction that set the payout aside at the vault (64 hex), or "". */
+  eth_lock_tx?: string;
+  /** Paid, and its Ethereum transaction is still being looked for. */
+  eth_tx_pending?: boolean;
 }
 export const usdtInfo = (token?: string) => call<UsdtInfo>("usdt_info", { token: token ?? null });
 export const usdtDepositAddress = () => call<UsdtDeposit>("usdt_deposit_address");

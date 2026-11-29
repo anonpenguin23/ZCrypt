@@ -9,7 +9,9 @@ import {
   saveFile,
   SHARE_CHANNELS,
   ShareChannel,
+  usdtInfo,
 } from "../lib/api";
+import BridgeActivity from "./BridgeActivity";
 
 interface Tx {
   tx_id: string;
@@ -190,6 +192,9 @@ export default function History({ active }: { active: boolean }) {
   const [items, setItems] = useState<Tx[]>([]);
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [tickers, setTickers] = useState<Record<string, string>>({});
+  // The scale of each coin as the chain has it. A row written before the wallet knew a
+  // coin's scale carries a guess, so the row's own number is only the fallback.
+  const [scales, setScales] = useState<Record<string, number>>({});
   const [open, setOpen] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [saved, setSaved] = useState<Record<string, string>>({});
@@ -207,8 +212,21 @@ export default function History({ active }: { active: boolean }) {
     call<HeldAsset[]>("held_assets")
       .then((assets) => {
         const m: Record<string, string> = {};
-        for (const a of assets) m[a.asset_id] = a.ticker;
-        setTickers(m);
+        const d: Record<string, number> = {};
+        for (const a of assets) {
+          m[a.asset_id] = a.ticker;
+          d[a.asset_id] = a.decimals;
+        }
+        setTickers((t) => ({ ...t, ...m }));
+        setScales((t) => ({ ...t, ...d }));
+      })
+      .catch(() => {});
+    // A coin from the token bridge keeps its name here after the balance went to zero.
+    usdtInfo()
+      .then((i) => {
+        if (!i.asset_id) return;
+        setTickers((t) => ({ ...t, [i.asset_id]: i.ticker }));
+        setScales((t) => ({ ...t, [i.asset_id]: i.decimals }));
       })
       .catch(() => {});
   }, []);
@@ -289,6 +307,7 @@ export default function History({ active }: { active: boolean }) {
   return (
     <div>
       <h2 className="view-title">📋 History</h2>
+      <BridgeActivity active={active} />
       {unsent.length > 0 && (
         <div className="unsent">
           <h3>Still on this computer</h3>
@@ -321,7 +340,7 @@ export default function History({ active }: { active: boolean }) {
                 </div>
                 <div className={`tx-amount ${t.amount >= 0 ? "pos" : "neg"}`}>
                   {t.amount >= 0 ? "+" : "−"}
-                  {fmtAsset(Math.abs(t.amount), t.decimals)}
+                  {fmtAsset(Math.abs(t.amount), scales[t.asset_id] ?? t.decimals)}
                   <span style={{ fontSize: "0.7em", opacity: 0.7, marginLeft: "0.3em" }}>{unitOf(t.asset_id)}</span>
                 </div>
                 <span className="pill">✓ {t.status}</span>

@@ -1411,6 +1411,56 @@ impl Client {
         Ok(ok)
     }
 
+    /// The Ethereum transactions of one withdrawal: the one that set the payout aside (the
+    /// vault's `PayoutLocked` event for `escrow_id`) and the one that paid it out
+    /// (`PayoutClaimed`), each when it exists. Searched from the latest block back over
+    /// `lookback` blocks, `chunk` blocks per query, on the first of the wallet's nodes that
+    /// answers. For showing links only: nothing is decided on them.
+    pub fn payout_txs(&self, escrow_id: &Hash, lookback: u64, chunk: u64) -> Result<(Option<[u8; 32]>, Option<[u8; 32]>), String> {
+        let (locked, claimed) = (keccak(b"PayoutLocked(bytes32,address,bytes32,address,uint256,uint64)"), keccak(b"PayoutClaimed(bytes32,bytes32)"));
+        let mut last = "the wallet has no Ethereum node".to_string();
+        for eth in &self.eth {
+            let read = || -> Result<(Option<[u8; 32]>, Option<[u8; 32]>), String> {
+                let latest = eth.latest_block()?;
+                let floor = latest.saturating_sub(lookback);
+                let chunk = chunk.max(1);
+                let mut to = latest;
+                let (mut lock_tx, mut claim_tx) = (None, None);
+                loop {
+                    let from = floor.max(to.saturating_sub(chunk - 1));
+                    let logs = eth.logs(json!({
+                        "address": hex0x(&self.cfg.vault),
+                        "fromBlock": format!("0x{from:x}"),
+                        "toBlock": format!("0x{to:x}"),
+                        "topics": [[hex0x(&locked), hex0x(&claimed)], hex0x(escrow_id)],
+                    }))?;
+                    for l in &logs {
+                        if unhex(&l["address"])? != self.cfg.vault || l["removed"].as_bool() == Some(true) {
+                            continue;
+                        }
+                        let kind = l["topics"].as_array().and_then(|t| t.first()).map(unhex).transpose()?.unwrap_or_default();
+                        let Ok(tx) = <[u8; 32]>::try_from(unhex(&l["transactionHash"])?) else { continue };
+                        if kind == locked {
+                            lock_tx = Some(tx);
+                        } else if kind == claimed {
+                            claim_tx = Some(tx);
+                        }
+                    }
+                    // The lock is the older of the two, so finding it ends the search.
+                    if lock_tx.is_some() || from <= floor || from == 0 {
+                        return Ok((lock_tx, claim_tx));
+                    }
+                    to = from - 1;
+                }
+            };
+            match read() {
+                Ok(v) => return Ok(v),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     /// The vault has locked this payout (at least `amount` of `token`), finally, on every
     /// Ethereum node the wallet asks. Returns the expiry. Until this is `Ok` the secret must
     /// stay in the wallet.
