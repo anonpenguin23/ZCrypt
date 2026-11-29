@@ -46,6 +46,14 @@ for n in "${N[@]}"; do
   echo -n "  waiting for $n "
   for _ in $(seq 1 120); do curl -sf "$n/status" >/dev/null 2>&1 && { echo "up"; break; }; echo -n .; sleep 2; done
 done
+# A node answers before the network has made its first block. The launch starts from the
+# chain's height, so wait for one.
+for _ in $(seq 1 120); do
+  H="$(curl -sf "${N[0]}/status" | grep -o '"latest_block_height":"[0-9]*"' | grep -o '[0-9]*' || true)"
+  [ "${H:-0}" -ge 1 ] && break
+  sleep 1
+done
+[ "${H:-0}" -ge 1 ] || fail "the network made no block"
 
 if [ -n "${ZCRYPT_ETH_FORK_URL:-}" ]; then
   say "A local Ethereum node, forked from mainnet (real USDT)"

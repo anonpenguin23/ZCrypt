@@ -395,7 +395,8 @@ fn main() {
             let blessing = args.get(5).map(|b| hex::decode(b).unwrap_or_else(|_| die("the blessing must be hex"))).unwrap_or_default();
             let phrase = std::fs::read_to_string(need("USDT_GAS_PHRASE_FILE")).unwrap_or_else(|e| die(&e.to_string()));
             let account = Account::from_mnemonic(phrase.trim(), "").unwrap_or_else(|| die("USDT_GAS_PHRASE_FILE does not hold a valid phrase"));
-            let from: i64 = std::env::var("USDT_ZC_START").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+            // Blocks start at 1: a start taken from a chain that had made no block yet is 0.
+            let from: i64 = std::env::var("USDT_ZC_START").ok().and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
             let tip = zc.height().unwrap_or_else(|e| die(&e));
             let leaves = zc.leaves().unwrap_or_else(|e| die(&e));
             let coins = zcrypt_coins_received(&zc, &account, from, tip).unwrap_or_else(|e| die(&e));
