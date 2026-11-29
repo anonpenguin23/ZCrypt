@@ -175,8 +175,86 @@ fn delivered_txs(raw: &[Value], codes: &[i64], height: i64) -> Result<Vec<Vec<u8
     Ok(out)
 }
 
+/// Read a CometBFT `/tx?hash=0x..` answer for `hash` (hex, any case): `Some(code)` when
+/// the transaction is in a block (its delivery code; no `code` field is the proto3 default
+/// 0), `None` when the node says it does not know the hash. Anything else (indexing off,
+/// an answer for another hash, a malformed body) is an error, never "not found".
+fn parse_tx_lookup(resp: &Value, hash: &str) -> Result<Option<i64>, String> {
+    if !resp["error"].is_null() {
+        let msg = resp["error"]["data"].as_str().or_else(|| resp["error"]["message"].as_str()).unwrap_or("");
+        let named = msg.to_ascii_lowercase().contains(&hash.to_ascii_lowercase());
+        return if named && msg.contains("not found") { Ok(None) } else { Err(format!("tx {hash}: {msg}")) };
+    }
+    let res = &resp["result"];
+    if !res["hash"].as_str().is_some_and(|h| h.eq_ignore_ascii_case(hash)) || res["height"].is_null() || !res["tx_result"].is_object() {
+        return Err(format!("tx {hash}: malformed RPC response"));
+    }
+    match &res["tx_result"]["code"] {
+        Value::Null => Ok(Some(0)),
+        c => c.as_i64().map(Some).ok_or_else(|| format!("tx {hash}: malformed result code")),
+    }
+}
+
+impl Zcrypt {
+    /// Whether the transaction with CometBFT hash `hash` (hex of the SHA-256 of the raw
+    /// tx) is in a block, and with which delivery code: `Some(0)` delivered, `Some(n)`
+    /// included but failed, `None` unknown to the node (never broadcast, still in a
+    /// mempool, or dropped). Needs the node's tx indexer (`indexer = "kv"`, the default).
+    pub fn tx_result_code(&self, hash: &str) -> Result<Option<i64>, String> {
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("tx {hash}: not a transaction hash"));
+        }
+        let u = format!("{}/tx?hash=0x{}", self.url, hash);
+        // CometBFT answers an unknown hash with an RPC error body on a non-200 status.
+        let resp = match self.agent().get(&u).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => return Err(format!("tx {hash}: {e}")),
+        };
+        let v: Value = resp.into_json().map_err(|e| format!("tx {hash} json: {e}"))?;
+        parse_tx_lookup(&v, hash)
+    }
+}
+
+#[cfg(test)]
+mod tx_lookup_tests {
+    use super::parse_tx_lookup;
+    use serde_json::json;
+
+    #[test]
+    fn tx_lookup_reads_found_failed_and_not_found() {
+        let h = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
+        let found = json!({"result": {"hash": h, "height": "42", "tx_result": {"code": 0, "log": ""}}});
+        assert_eq!(parse_tx_lookup(&found, h).unwrap(), Some(0));
+        // No `code` field is code 0; the hash compares without regard to case.
+        let found = json!({"result": {"hash": h.to_lowercase(), "height": "42", "tx_result": {"log": ""}}});
+        assert_eq!(parse_tx_lookup(&found, h).unwrap(), Some(0));
+        let failed = json!({"result": {"hash": h, "height": "42", "tx_result": {"code": 7, "log": "spent"}}});
+        assert_eq!(parse_tx_lookup(&failed, h).unwrap(), Some(7));
+        let missing = json!({"error": {"code": -32603, "message": "Internal error", "data": format!("tx ({h}) not found")}});
+        assert_eq!(parse_tx_lookup(&missing, h).unwrap(), None);
+        // Fail closed: none of these may read as "not found" or "delivered".
+        let off = json!({"error": {"code": -32603, "message": "Internal error", "data": "transaction indexing is disabled"}});
+        assert!(parse_tx_lookup(&off, h).is_err());
+        assert!(parse_tx_lookup(&json!({"error": {"message": "tx (ABCD) not found"}}), h).is_err());
+        assert!(parse_tx_lookup(&json!({}), h).is_err());
+        assert!(parse_tx_lookup(&json!({"result": {"hash": "00", "height": "1", "tx_result": {"code": 0}}}), h).is_err());
+        assert!(parse_tx_lookup(&json!({"result": {"hash": h, "height": "1", "tx_result": {"code": "0"}}}), h).is_err());
+        assert!(parse_tx_lookup(&json!({"result": {"hash": h, "tx_result": {"code": 0}}}), h).is_err());
+    }
+}
+
 pub struct Zcrypt {
     url: String,
+}
+
+/// A node's own account of where it is ([`Zcrypt::sync_status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub height: i64,
+    /// BFT time of the latest block, unix seconds.
+    pub time: u64,
+    pub catching_up: bool,
 }
 
 impl Zcrypt {
@@ -272,6 +350,26 @@ impl Zcrypt {
             .as_str()
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| "no height".to_string())
+    }
+
+    /// Where the node is, from `/status`: its latest height, that block's BFT time (unix
+    /// seconds) and whether it says it is still catching up. A node that is replaying
+    /// history answers every query with old state, so a caller that makes a decision on
+    /// "this escrow is open" must look here first.
+    pub fn sync_status(&self) -> Result<SyncStatus, String> {
+        let b: Value = self.agent()
+            .get(&format!("{}/status", self.url))
+            .call()
+            .map_err(|e| e.to_string())?
+            .into_json()
+            .map_err(|e| e.to_string())?;
+        let s = &b["result"]["sync_info"];
+        Ok(SyncStatus {
+            height: s["latest_block_height"].as_str().and_then(|x| x.parse().ok()).ok_or("status: no height")?,
+            time: parse_rfc3339_secs(s["latest_block_time"].as_str().ok_or("status: no block time")?)?,
+            // Missing is read as "catching up": never as "in sync".
+            catching_up: s["catching_up"].as_bool().unwrap_or(true),
+        })
     }
 
     /// The raw txs of a block that consensus DELIVERED SUCCESSFULLY (result code 0), decoded.

@@ -1,47 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import QRCode from "qrcode";
 
-/** Upper case takes the QR alphanumeric mode: a 2,008-character address drops from version 40 to about 30. */
-function qrText(text: string): string {
-  return /^[a-z0-9]+$/.test(text) ? text.toUpperCase() : text;
-}
-import { call, copy, copySensitive, fmtAsset, saveFile } from "../lib/api";
+import { call, copy, copySensitive, fmtAsset, saveFile, usdtDepositAddress, usdtInfo, type UsdtToken } from "../lib/api";
+import { QrFull } from "./QrFull";
+import DepositSheet from "./DepositSheet";
 import { authError, Banner, Btn, Icon, overlay, Sheet, shareFile, short, Spinner } from "./ui";
 
-/**
- * Full-screen code for another phone to scan. Sized in DEVICE pixels, not CSS pixels: on a
- * 3x screen the modules can be 8 device pixels each (a third larger than the in-card code,
- * which is held to whole CSS pixels) and still land on the pixel grid the camera sees.
- */
-function QrFull({ text, onClose, children }: { text: string; onClose: () => void; children?: React.ReactNode }) {
-  const [src, setSrc] = useState("");
-  const [css, setCss] = useState(0);
-  useEffect(() => {
-    const dpr = Math.max(1, Math.round(window.devicePixelRatio || 1));
-    const n = QRCode.create(qrText(text), { errorCorrectionLevel: "L" }).modules.size + 8;
-    const avail = Math.min(window.innerWidth, window.innerHeight - 230) * dpr;
-    const scale = Math.max(1, Math.floor(avail / n));
-    setCss((n * scale) / dpr);
-    setSrc("");
-    QRCode.toDataURL(qrText(text), { margin: 4, scale, errorCorrectionLevel: "L", color: { dark: "#000000", light: "#ffffff" } })
-      .then(setSrc)
-      .catch(() => setSrc(""));
-  }, [text]);
-  return overlay(
-    <div className="m-qrfull" onClick={onClose} role="button" aria-label="Close">
-      {src ? <img src={src} alt="Address QR code" style={{ width: css, height: css }} /> : <Spinner />}
-      <div className="m-qrfull-addr">{short(text, 10, 8)}</div>
-      {/* The buttons act on the address; a tap anywhere else closes the code. */}
-      {children && <div className="m-qrfull-actions" onClick={(e) => e.stopPropagation()}>{children}</div>}
-      <div className="m-qrfull-hint">Turn screen brightness up. Tap the code to close.</div>
-    </div>
-  );
-}
 import Success from "./Success";
 import Waiting from "./Waiting";
 import { useAuth } from "./MobileApp";
 
-type Which = "normal" | "stealth";
+type Which = "normal" | "stealth" | "eth";
 interface Stealth {
   index: number;
   address: string;
@@ -85,10 +53,21 @@ export default function ReceiveScreen({
   const [failed, setFailed] = useState("");
   const [pasted, setPasted] = useState(false);
   const [receiving, setReceiving] = useState<"coin" | "receipt">("coin");
+  // Tokens that can be paid in from Ethereum (USDT, USDC), this wallet's Ethereum address
+  // for them, and whether the sheet with the fees and the deposits is open.
+  const [bridge, setBridge] = useState<UsdtToken[]>([]);
+  const [eth, setEth] = useState("");
+  const [deposit, setDeposit] = useState(false);
 
   const load = useCallback(() => {
     call<string>("get_address").then(setNormal).catch(() => {});
     call<Stealth[]>("list_stealth_addresses").then(setStealth).catch(() => {});
+    usdtInfo()
+      .then((i) => {
+        setBridge(i.tokens);
+        if (i.tokens.length > 0) usdtDepositAddress().then((d) => setEth(d.address)).catch(() => {});
+      })
+      .catch(() => {});
   }, []);
   useEffect(() => {
     if (active) load();
@@ -96,7 +75,8 @@ export default function ReceiveScreen({
 
   const shownStealth = stealth.find((x) => x.index === stealthIdx) ?? stealth[stealth.length - 1];
   const lastStealth = shownStealth?.address ?? "";
-  const address = which === "normal" ? normal : lastStealth;
+  const address = which === "normal" ? normal : which === "eth" ? eth : lastStealth;
+  const tokens = bridge.map((t) => t.symbol).join(" / ");
 
   async function receive(raw: string) {
     const s = raw.trim();
@@ -139,7 +119,7 @@ export default function ReceiveScreen({
     // text file the recipient can open or paste from. Elsewhere: the web share API with the
     // address as text, then the clipboard as a last resort.
     if (/iPhone|iPad|iPod|Android/.test(navigator.userAgent)) {
-      await shareFile(address + "\n", "zcrypt-address.txt", saveFile);
+      await shareFile(address + "\n", which === "eth" ? "deposit-address.txt" : "zcrypt-address.txt", saveFile);
       return;
     }
     try {
@@ -278,7 +258,7 @@ export default function ReceiveScreen({
           <p className="m-rx-fine">A receipt is only checked. It does not move funds.</p>
         </div>
 
-        <div className="m-rx-dock">
+        <div className={`m-rx-dock ${bridge.length > 0 ? "three" : ""}`}>
           <button className="m-rx-tile" onClick={() => openTile("normal")}>
             <span className="m-rx-glyph z">Z</span>
             <span className="m-rx-name">ZCRYPT</span>
@@ -289,12 +269,24 @@ export default function ReceiveScreen({
             <span className="m-rx-name">Shielded</span>
             <span className="m-rx-sub">{newBusy ? "creating…" : lastStealth ? short(lastStealth, 4, 4) : "create"}</span>
           </button>
+          {bridge.length > 0 && (
+            <button className="m-rx-tile" disabled={!eth} onClick={() => openTile("eth")}>
+              <span className="m-rx-glyph d">$</span>
+              <span className="m-rx-name">{tokens}</span>
+              <span className="m-rx-sub">{eth ? short(eth, 4, 4) : "…"}</span>
+            </button>
+          )}
         </div>
         <p className="m-rx-fine">Tap an address to show its code.</p>
       </div>
 
       {full && address && (
-        <QrFull text={address} onClose={() => setFull(null)}>
+        <QrFull text={address} exact={which === "eth"} onClose={() => setFull(null)}>
+          {which === "eth" && (
+            <div className="m-qrfull-note">
+              <b>{tokens} on the Ethereum network only.</b> Sent on Tron or any other network, it will not arrive.
+            </div>
+          )}
           <div className="m-btnrow">
             <Btn kind="secondary" onClick={async () => { await copy(address); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
               <Icon name={copied ? "check" : "copy"} size={18} /> {copied ? "Copied" : "Copy"}
@@ -303,6 +295,11 @@ export default function ReceiveScreen({
               <Icon name="share" size={18} /> Share
             </Btn>
           </div>
+          {which === "eth" && (
+            <Btn full kind="ghost" small onClick={() => { setFull(null); setDeposit(true); }}>
+              Fees and your deposits
+            </Btn>
+          )}
           {which === "stealth" && (
             <>
               <Btn full kind="ghost" small disabled={newBusy} onClick={newStealth}>{newBusy ? "Creating…" : oldStealth ? "This older address is not in your phrase: make a new one" : "New shielded address"}</Btn>
@@ -313,6 +310,15 @@ export default function ReceiveScreen({
           )}
         </QrFull>
       )}
+
+      <DepositSheet
+        open={deposit}
+        onClose={() => setDeposit(false)}
+        onArrived={(msg) => {
+          toast("Deposit arrived", msg);
+          onReceived();
+        }}
+      />
 
       <Sheet open={listOpen} onClose={closeList} title="Shielded addresses">
         <p className="m-hint" style={{ marginTop: 0 }}>

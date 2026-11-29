@@ -10,6 +10,7 @@ wallet/dist/
 # run/debug output — regenerable
 *.log
 nohup.out
+chain/SALE_DESK.md
 zcrypt-state*.bin
 impl/*_output.txt
 impl/unit_only.txt
@@ -46,7 +47,17 @@ zcryptlaunchholdingpage/
 
 # operator secrets mounted into containers (reserve key etc.)
 chain/secrets/
+chain/usdt-sidecar/secrets/
+chain/usdt-sidecar/.env
+chain/usdt-sidecar/launch.env
+chain/usdt-sidecar/launch/
+# editor swap files next to those (a swap file of launch.env holds what launch.env holds)
+chain/usdt-sidecar/.*.swp
+chain/usdt-sidecar/.*.swo
 impl/reserve.key
 
 # local iOS packaging output
 wallet/build/
+# The foundation phrase must never be in the tree.
+chain/usdt-sidecar/mnemonic
+**/mnemonic

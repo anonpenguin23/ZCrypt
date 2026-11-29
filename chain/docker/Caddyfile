@@ -93,11 +93,21 @@
 	}
 	# JSON-RPC over POST at the root (the wallet posts broadcast_tx_commit this way).
 	# The envelope can name any RPC method, so it is rate-limited as a BROADCAST (30/min
-	# per IP, above) rather than as a read. Method-level filtering of the JSON body is not
-	# done at the edge; CometBFT's unsafe_* methods stay disabled in its own config.
+	# per IP, above) rather than as a read, and only the three broadcast methods pass:
+	# net_info, unconfirmed_txs, dump_consensus_state and the rest are not reachable
+	# through a POST either. The body check is deliberately strict, because CometBFT
+	# decodes the envelope with Go's JSON rules (keys match without regard to case, the
+	# last duplicate key wins, escapes are allowed in keys):
+	#   * the method named is one of the broadcast methods;
+	#   * "method" appears exactly once in the whole body, in any letter case (this also
+	#     refuses a batch array of several calls);
+	#   * the body holds no backslash, so a key cannot be spelled with an escape.
+	# The wallet and the bridge client send {"id","jsonrpc","method","params":{"tx":base64}},
+	# which contains neither a second "method" nor a backslash.
 	@jsonrpc {
 		method POST
 		path /
+		expression `{http.request.body}.matches(r'"method"\s*:\s*"broadcast_tx_(commit|sync|async)"') && !{http.request.body}.matches(r'(?is)"method".*"method"') && !{http.request.body}.matches(r'\\')`
 	}
 	handle @allowed {
 		reverse_proxy cometbft:26657
@@ -117,3 +127,8 @@
 		respond "not found" 404
 	}
 }
+
+# The token bridge sidecar, when this server runs one (chain/usdt-sidecar/, started with its
+# own compose file on this stack's network). Without it this vhost answers 502, which is
+# harmless.
+import /etc/caddy/usdt.caddy

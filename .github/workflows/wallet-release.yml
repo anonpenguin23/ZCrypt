@@ -76,6 +76,11 @@ env:
   # wallet/src-tauri/src/chain.rs). Format: chain-id=hex[,hex];...
   # Before a reserve rotation, ship a release that lists BOTH the old and the new key.
   ZCRYPT_RESERVE_PK_PINS: "zcrypt-1=03fa3abbc2b4c15e11723e909c8a01ef130ecc88c62776b0f87bf828c367661e32"
+  # The token bridge this wallet build trusts, per chain id (compiled in by
+  # wallet/src-tauri/src/usdt.rs): the contracts, the tokens it offers, the sidecars and
+  # the Ethereum nodes, as one JSON document. Empty until the bridge is deployed: the wallet then shows
+  # USDT as not available. Fill it in from `usdt_admin check` (impl/bridge/USDT.md).
+  ZCRYPT_USDT_PINS: ""
 
 jobs:
   # A browser-downloaded disk image is checked on its own. A notarized app

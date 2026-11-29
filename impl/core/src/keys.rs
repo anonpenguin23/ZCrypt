@@ -664,6 +664,14 @@ pub fn encrypt_note_asset(to: &Address, value: u64, blind: Blind, asset_id: u64)
     kem::encrypt(&RecipientPublic { mlkem: ek }, &note)
 }
 
+/// `encrypt_note_asset` with randomness drawn from `seed` (see `kem::encrypt_seeded`: only
+/// for notes whose contents are public).
+pub fn encrypt_note_asset_seeded(to: &Address, value: u64, blind: Blind, asset_id: u64, seed: &[u8; 32]) -> KemCiphertext {
+    let ek = kem::ek_from_bytes(&to.ek).expect("validated at Address::from_bytes");
+    let note = encode_note(value, &blind, asset_id);
+    kem::encrypt_seeded(&RecipientPublic { mlkem: ek }, &note, seed)
+}
+
 /// A bearer coin: the spend secret is embedded, so possession is ownership. There
 /// is no recipient and no note encryption — whoever holds the bytes can sweep it.
 /// Not covered by any view key.

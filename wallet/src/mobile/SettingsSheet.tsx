@@ -12,7 +12,12 @@ interface NodeStatus {
 }
 interface Settings {
   node_url: string;
+  /** Minutes in the background before the wallet locks itself. 0 = never. */
+  auto_lock_minutes?: number;
+  [key: string]: unknown;
 }
+
+const AUTO_LOCK_CHOICES = [1, 2, 5, 15, 0];
 
 const VERSION: string = pkg.version;
 
@@ -22,6 +27,7 @@ export default function SettingsSheet({ open, onClose }: { open: boolean; onClos
   const [node, setNode] = useState<NodeStatus | null>(null);
   const [url, setUrl] = useState("");
   const [chain, setChain] = useState("");
+  const [settings, setSettings] = useState<Settings | null>(null);
   const [bioBusy, setBioBusy] = useState(false);
   // Change PIN: a three-step pad inside this sheet.
   const [changing, setChanging] = useState<"" | "old" | "new" | "again">("");
@@ -38,7 +44,12 @@ export default function SettingsSheet({ open, onClose }: { open: boolean; onClos
   useEffect(() => {
     if (!open) return;
     call<NodeStatus>("node_status").then(setNode).catch(() => setNode(null));
-    call<Settings>("get_settings").then((s) => setUrl(s.node_url)).catch(() => {});
+    call<Settings>("get_settings")
+      .then((s) => {
+        setSettings(s);
+        setUrl(s.node_url);
+      })
+      .catch(() => {});
     call<string>("chain_pin").then(setChain).catch(() => {});
     refreshStatus().catch(() => {});
   }, [open, refreshStatus]);
@@ -58,6 +69,21 @@ export default function SettingsSheet({ open, onClose }: { open: boolean; onClos
       toast("Could not change", String(e));
     } finally {
       setBioBusy(false);
+    }
+  }
+
+  // One tap moves to the next choice. The whole settings object goes back, so nothing
+  // else in it changes.
+  const autoLock = settings?.auto_lock_minutes ?? 2;
+  async function nextAutoLock() {
+    if (!settings) return;
+    const at = AUTO_LOCK_CHOICES.indexOf(autoLock);
+    const next = { ...settings, auto_lock_minutes: AUTO_LOCK_CHOICES[(at + 1) % AUTO_LOCK_CHOICES.length] };
+    try {
+      await call("save_settings", { settings: next });
+      setSettings(next);
+    } catch (e) {
+      toast("Could not change", String(e));
     }
   }
 
@@ -160,6 +186,14 @@ export default function SettingsSheet({ open, onClose }: { open: boolean; onClos
             <div className="secondary">Show the 24 words or save them to Files</div>
           </div>
           <Icon name="chevron" size={20} />
+        </button>
+        <button className="m-row" onClick={nextAutoLock} disabled={!settings}>
+          <span className="m-avatar soft"><Icon name="lock" size={20} /></span>
+          <div className="grow">
+            <div className="primary">Lock automatically</div>
+            <div className="secondary">{autoLock === 0 ? "Never" : `After ${autoLock} min in the background`}</div>
+          </div>
+          <span className="end secondary">Change</span>
         </button>
         <button className="m-row" onClick={() => { onClose(); lock(); }}>
           <span className="m-avatar soft"><Icon name="close" size={20} /></span>

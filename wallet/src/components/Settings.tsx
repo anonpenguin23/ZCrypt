@@ -33,7 +33,13 @@ interface WalletSettings {
   tor_proxy: string;
   broadcast_jitter: boolean;
   sale_url: string;
+  /** Minutes without input before the wallet locks itself. 0 = never. */
+  auto_lock_minutes: number;
+  /** Make the first claim on a new reward key as soon as it reaches 1 ZCRYPT. */
+  auto_first_claim: boolean;
 }
+
+const AUTO_LOCK_CHOICES = [0, 1, 5, 10, 30, 60];
 
 export default function Settings() {
   const [testing, setTesting] = useState(false);
@@ -81,6 +87,8 @@ export default function Settings() {
   };
   const [tor, setTor] = useState<TorStatus | null>(null);
   const [jitter, setJitter] = useState(true);
+  const [autoLock, setAutoLock] = useState(10);
+  const [autoClaim, setAutoClaim] = useState(true);
   const [pinned, setPinned] = useState<string | null>(null);
   // Bitcoin (self-custody): which network, and which Esplora server answers for it.
   const [btcNetwork, setBtcNetwork] = useState("bitcoin");
@@ -177,6 +185,8 @@ export default function Settings() {
         setTorEnabled(!!s.tor_enabled);
         setTorProxy(s.tor_proxy || "127.0.0.1:9050");
         setJitter(s.broadcast_jitter !== false);
+        setAutoLock(s.auto_lock_minutes ?? 10);
+        setAutoClaim(s.auto_first_claim !== false);
         setBtcNetwork(s.btc_network || "bitcoin");
         setEsploraUrl(s.esplora_url || "");
         setSaleUrl(s.sale_url || "");
@@ -202,6 +212,8 @@ export default function Settings() {
       tor_proxy: torProxy.trim() || "127.0.0.1:9050",
       broadcast_jitter: jitter,
       sale_url: full?.sale_url ?? "https://buy.zcrypt.network",
+      auto_lock_minutes: autoLock,
+      auto_first_claim: autoClaim,
       ...next,
     };
     setErr("");
@@ -237,6 +249,8 @@ export default function Settings() {
         tor_proxy: torProxy.trim() || "127.0.0.1:9050",
         broadcast_jitter: jitter,
         sale_url: "https://buy.zcrypt.network",
+        auto_lock_minutes: autoLock,
+        auto_first_claim: autoClaim,
       }),
       btc_network: btcNetwork,
       esplora_url: esploraUrl.trim(),
@@ -455,6 +469,47 @@ export default function Settings() {
             connection that would reveal your IP.
           </div>
         )}
+      </div>
+
+      <div className="card" style={{ marginTop: "1.2rem" }}>
+        <h2>🔒 Session</h2>
+        <div className="field" style={{ marginTop: "0.8rem" }}>
+          <label>Lock automatically</label>
+          <select
+            value={autoLock}
+            onChange={(e) => {
+              const m = Number(e.target.value);
+              setAutoLock(m);
+              saveSettings({ auto_lock_minutes: m });
+            }}
+          >
+            {(AUTO_LOCK_CHOICES.includes(autoLock) ? AUTO_LOCK_CHOICES : [...AUTO_LOCK_CHOICES, autoLock]).map((m) => (
+              <option key={m} value={m}>
+                {m === 0 ? "Never" : `After ${m} minute${m === 1 ? "" : "s"} without input`}
+              </option>
+            ))}
+          </select>
+          <div style={{ fontSize: "0.76rem", opacity: 0.6, marginTop: "0.3rem" }}>
+            The wallet also locks when the computer wakes from a sleep longer than this. A send in progress finishes
+            first, and pending swaps, deposits and redeems keep settling while locked.
+          </div>
+        </div>
+        <label style={{ display: "flex", alignItems: "center", gap: "0.6rem", cursor: "pointer", marginTop: "0.8rem" }}>
+          <input
+            type="checkbox"
+            checked={autoClaim}
+            onChange={(e) => {
+              setAutoClaim(e.target.checked);
+              saveSettings({ auto_first_claim: e.target.checked });
+            }}
+            style={{ width: "auto" }}
+          />
+          <span>Claim a new reward key's first rewards automatically, as soon as they reach 1 ZCRYPT</span>
+        </label>
+        <div style={{ fontSize: "0.76rem", opacity: 0.6, marginTop: "0.3rem" }}>
+          The first claim on a reward key is safest when it is small and early. With this on, each sync asks the node
+          about reward keys that have never been claimed (the query carries the reward key, not your payment address).
+        </div>
       </div>
 
       <div className="card" style={{ marginTop: "1.2rem" }}>

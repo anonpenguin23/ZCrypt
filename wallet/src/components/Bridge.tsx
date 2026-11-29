@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { call, toBaseAsset } from "../lib/api";
 import AssetSwap from "./AssetSwap";
+import Usdt from "./Usdt";
 
 interface Status {
   btc_connected: boolean;
@@ -50,7 +51,7 @@ const ZBTC_BASE = 100_000_000;
 const zfmt = (base: number) => (base / ZBTC_BASE).toLocaleString(undefined, { maximumFractionDigits: 8 });
 
 type Tab = "shield" | "redeem";
-type Surface = "bitcoin" | "swap";
+type Surface = "bitcoin" | "usdt" | "swap";
 
 export default function Bridge({
   active,
@@ -275,13 +276,20 @@ export default function Bridge({
     <div>
       <h2 className="view-title">Bridge</h2>
       <div className="card" style={{ maxWidth: 620, margin: "0 auto" }}>
-        <div className="seg">
+        <div className="seg seg-stack">
           <button
             className={`seg-btn ${surface === "bitcoin" ? "active" : ""}`}
             onClick={() => { setSurface("bitcoin"); setErr(""); }}
             disabled={busy !== ""}
           >
             Bitcoin <span className="seg-sub">BTC ⇄ zBTC</span>
+          </button>
+          <button
+            className={`seg-btn ${surface === "usdt" ? "active" : ""}`}
+            onClick={() => { setSurface("usdt"); setErr(""); }}
+            disabled={busy !== ""}
+          >
+            USDT <span className="seg-sub">USDT ⇄ zUSDT</span>
           </button>
           <button
             className={`seg-btn ${surface === "swap" ? "active" : ""}`}
@@ -292,7 +300,11 @@ export default function Bridge({
           </button>
         </div>
 
-        {surface === "swap" ? (
+        {surface === "usdt" ? (
+          <div style={{ marginTop: "1.1rem" }}>
+            <Usdt active={active} onChanged={onSwapped} />
+          </div>
+        ) : surface === "swap" ? (
           <div style={{ marginTop: "1.1rem" }}>
             <AssetSwap active={active} />
           </div>

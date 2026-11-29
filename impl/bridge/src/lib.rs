@@ -289,6 +289,54 @@ pub fn classify_htlc_witness_item(item: &[u8]) -> Result<HtlcSpend, String> {
     }
 }
 
+/// Bitcoin blocks of wallet history [`Btc::htlc_utxos`] reads for this wallet's own sends
+/// to an HTLC address (about four weeks). Longer than any HTLC the bridge funds lives, so a
+/// funding inside its own lock window is always in range; unconfirmed sends are returned
+/// whatever their age.
+pub const HTLC_FUNDING_LOOKBACK_BLOCKS: u64 = 4032;
+
+/// This wallet's sends to `addr` among wallet tx entries (the `transactions` array of
+/// `listsinceblock`, same shape as `listtransactions`), as `(txid, vout, sats)`. Abandoned
+/// and conflicted (negative confirmations) entries are not fundings.
+fn own_sends_to(entries: &[serde_json::Value], addr: &str) -> Vec<(Txid, u32, u64)> {
+    let mut out = Vec::new();
+    for t in entries {
+        if t["category"].as_str() != Some("send") || t["address"].as_str() != Some(addr) {
+            continue;
+        }
+        if t["abandoned"].as_bool().unwrap_or(false) || t["confirmations"].as_i64().unwrap_or(0) < 0 {
+            continue;
+        }
+        let (Some(txid_str), Some(vout)) = (t["txid"].as_str(), t["vout"].as_u64()) else { continue };
+        let Ok(txid) = Txid::from_str(txid_str) else { continue };
+        // Wallet listings report sends as negative BTC amounts.
+        let sats = (t["amount"].as_f64().unwrap_or(0.0).abs() * 1e8).round() as u64;
+        out.push((txid, vout as u32, sats));
+    }
+    out
+}
+
+/// The preimage `tx` reveals when it spends the HTLC `utxo` through the CLAIM branch:
+/// the input is selected by its prevout, its witness item 1 is classified by
+/// [`classify_htlc_witness_item`], and the preimage must hash to a hashlock the HTLC
+/// script commits to. `None` when `tx` does not spend the outpoint, spends it through the
+/// refund branch, or carries 32 bytes that do not open this script's hashlock.
+pub fn htlc_claim_preimage_in_tx(tx: &Transaction, utxo: &HtlcUtxo) -> Result<Option<Vec<u8>>, String> {
+    let Some(vin) = tx.input.iter().find(|vin| vin.previous_output == utxo.outpoint) else {
+        return Ok(None);
+    };
+    let Some(item) = vin.witness.nth(1) else {
+        return Ok(None);
+    };
+    match classify_htlc_witness_item(item)? {
+        HtlcSpend::Claimed(pre) => {
+            let lock = zcrypt_core::nullifier::htlc_hashlock(&pre);
+            Ok(utxo.script.as_bytes().windows(lock.len()).any(|w| w == lock).then_some(pre))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// A funded HTLC output on Bitcoin.
 #[derive(Debug, Clone)]
 pub struct HtlcUtxo {
@@ -568,14 +616,30 @@ impl Btc {
     }
 
     /// Every output currently locked to `script`'s P2WSH address that this node can see:
-    /// the CONFIRMED UTXO set (`scantxoutset`) PLUS this wallet's own UNCONFIRMED sends to
-    /// that address (`listtransactions`), so a funding that is still in the mempool after a
-    /// crash or a transient RPC error is found before the daemon funds again (bridge H2 /
-    /// L3). A user resuming a deposit uses the same lookup.
+    /// the CONFIRMED UTXO set (`scantxoutset`) PLUS this wallet's own sends to that address
+    /// that the scan cannot show (`listsinceblock`): the ones still in the mempool and the
+    /// ones mined in the last [`HTLC_FUNDING_LOOKBACK_BLOCKS`] blocks, so a funding that is
+    /// unconfirmed after a crash or a transient RPC error is found before the daemon funds
+    /// again (bridge H2 / L3). A user resuming a deposit uses the same lookup.
+    ///
+    /// The wallet lookup FAILS CLOSED: an RPC error is returned to the caller, never read as
+    /// "no sends". The callers decide whether to fund from this answer, and an empty answer
+    /// from a node that could not be asked would fund the same script a second time.
+    /// `listsinceblock` returns every wallet tx since the given block and every unconfirmed
+    /// one whatever its age, so the lookup is bounded by time, not by a count of wallet
+    /// entries (the `listtransactions` page it replaces stopped at the last 1000 entries, and
+    /// a busy wallet could push an unrecorded funding out of that page).
     pub fn htlc_utxos(&self, script: &ScriptBuf) -> Result<Vec<HtlcUtxo>, String> {
         use serde_json::json;
         let addr = htlc_address(script, self.network);
         let desc = format!("addr({addr})");
+        // Read the lookback anchor BEFORE the scan: a funding mined while the scan runs is
+        // then inside the wallet window even though the scan itself missed it.
+        let tip = self.height().map_err(|e| format!("htlc_utxos: btc height: {e}"))?;
+        let since = self
+            .rpc
+            .get_block_hash(tip.saturating_sub(HTLC_FUNDING_LOOKBACK_BLOCKS))
+            .map_err(|e| format!("htlc_utxos: lookback block hash: {e}"))?;
         let res = self.scan_utxos(&desc)?;
         let mut out = Vec::new();
         for u in res["unspents"].as_array().into_iter().flatten() {
@@ -585,30 +649,63 @@ impl Btc {
             let txid = Txid::from_str(txid_str).map_err(|e| e.to_string())?;
             out.push(HtlcUtxo { outpoint: OutPoint { txid, vout }, value: Amount::from_sat(sats), script: script.clone() });
         }
-        // Own unconfirmed sends (mempool) to the HTLC address.
-        let addr_s = addr.to_string();
+        // Own sends to the HTLC address: unconfirmed (mempool) and recently mined.
         let lt: serde_json::Value = self
             .rpc
-            .call("listtransactions", &[json!("*"), json!(1000), json!(0), json!(true)])
-            .unwrap_or(serde_json::Value::Null);
-        for t in lt.as_array().into_iter().flatten() {
-            if t["category"].as_str() != Some("send") || t["address"].as_str() != Some(addr_s.as_str()) {
-                continue;
-            }
-            if t["abandoned"].as_bool().unwrap_or(false) || t["confirmations"].as_i64().unwrap_or(0) < 0 {
-                continue;
-            }
-            let (Some(txid_str), Some(vout)) = (t["txid"].as_str(), t["vout"].as_u64()) else { continue };
-            let Ok(txid) = Txid::from_str(txid_str) else { continue };
-            let vout = vout as u32;
+            .call("listsinceblock", &[json!(since.to_string())])
+            .map_err(|e| format!("htlc_utxos: wallet send lookup failed ({e}); not assuming the HTLC is unfunded"))?;
+        let entries = lt["transactions"]
+            .as_array()
+            .ok_or("htlc_utxos: wallet send lookup returned no transaction list; not assuming the HTLC is unfunded")?;
+        for (txid, vout, sats) in own_sends_to(entries, &addr.to_string()) {
             if out.iter().any(|u| u.outpoint.txid == txid && u.outpoint.vout == vout) {
                 continue;
             }
-            // listtransactions reports sends as negative BTC amounts.
-            let sats = (t["amount"].as_f64().unwrap_or(0.0).abs() * 1e8).round() as u64;
             out.push(HtlcUtxo { outpoint: OutPoint { txid, vout }, value: Amount::from_sat(sats), script: script.clone() });
         }
         Ok(out)
+    }
+
+    /// The preimage revealed by an UNCONFIRMED claim of the HTLC `utxo` that sits in THIS
+    /// node's mempool, or `None` when the mempool holds no spend of it or the spend is not a
+    /// claim (the operator's own refund, for one). `gettxspendingprevout` (Bitcoin Core 24+)
+    /// names the mempool tx spending the outpoint; its witness is then classified exactly
+    /// like a confirmed spend. On an older node the error says "not supported" and the
+    /// caller falls back to confirmed blocks only.
+    ///
+    /// This is one node's view. A claim that never reached this mempool (sent to a miner
+    /// directly, or evicted here) is not seen until it is mined.
+    pub fn htlc_mempool_claim(&self, utxo: &HtlcUtxo) -> Result<Option<Vec<u8>>, String> {
+        use serde_json::json;
+        let prevout = json!([{ "txid": utxo.outpoint.txid.to_string(), "vout": utxo.outpoint.vout }]);
+        let v: serde_json::Value = self.rpc.call("gettxspendingprevout", &[prevout]).map_err(|e| {
+            let e = e.to_string();
+            if e.contains("Method not found") || e.contains("-32601") {
+                format!("mempool spend lookup not supported by this bitcoind (gettxspendingprevout needs Bitcoin Core 24 or newer): {e}")
+            } else {
+                e
+            }
+        })?;
+        let Some(spender) = v.get(0).and_then(|e| e["spendingtxid"].as_str()) else {
+            return Ok(None);
+        };
+        let txid = Txid::from_str(spender).map_err(|e| e.to_string())?;
+        // `getrawtransaction` serves a mempool tx without -txindex. If it is gone again it
+        // was mined or evicted in between, and the confirmed-chain scan covers the first.
+        let Ok(tx) = self.rpc.get_raw_transaction(&txid, None) else {
+            return Ok(None);
+        };
+        htlc_claim_preimage_in_tx(&tx, utxo)
+    }
+
+    /// Everything this wallet holds, in satoshis: trusted, unconfirmed incoming (a sweep or
+    /// a refund paying this wallet is "untrusted pending" until mined) and immature.
+    pub fn wallet_balance_sat(&self) -> Result<u64, String> {
+        let v: serde_json::Value = self.rpc.call("getbalances", &[]).map_err(|e| e.to_string())?;
+        let mine = &v["mine"];
+        let trusted = mine["trusted"].as_f64().ok_or("getbalances: no mine.trusted")?;
+        let btc = trusted + mine["untrusted_pending"].as_f64().unwrap_or(0.0) + mine["immature"].as_f64().unwrap_or(0.0);
+        Ok((btc.max(0.0) * 1e8).round() as u64)
     }
 
     /// Whether `utxo` is still unspent on this node's CONFIRMED chain (`gettxout` without
@@ -842,6 +939,20 @@ pub trait BtcBackend {
     fn fresh_payout_address(&self) -> Result<Address, String> {
         Err("fresh payout address not supported".into())
     }
+    /// The preimage revealed by an UNCONFIRMED claim of the HTLC `utxo` in this backend's
+    /// own mempool, `None` when it sees no such claim. The redeem watcher reads it every
+    /// tick so a claim that is deliberately kept unconfirmed still finalizes the burn.
+    /// Backends without a mempool view return an error containing "not supported"; the
+    /// caller then relies on confirmed blocks alone.
+    fn htlc_mempool_claim(&self, _utxo: &HtlcUtxo) -> Result<Option<Vec<u8>>, String> {
+        Err("mempool spend lookup not supported by this backend".to_string())
+    }
+    /// Everything the backend's own wallet holds, in satoshis, unconfirmed incoming
+    /// included. Feeds the watcher's solvency stop. Backends without a wallet balance
+    /// return an error containing "not supported".
+    fn wallet_balance_sat(&self) -> Result<u64, String> {
+        Err("wallet balance not supported by this backend".to_string())
+    }
     /// The block (internal byte order) `txid` is confirmed in on this backend's best chain,
     /// `None` while unconfirmed. Used to detect a deposit re-mined by a reorg so its immature
     /// mint can be re-anchored before the void grace expires (bridge M2).
@@ -942,6 +1053,12 @@ impl BtcBackend for Btc {
     }
     fn tx_block_hash(&self, txid: &Txid) -> Result<Option<[u8; 32]>, String> {
         Btc::tx_block_hash(self, txid)
+    }
+    fn htlc_mempool_claim(&self, utxo: &HtlcUtxo) -> Result<Option<Vec<u8>>, String> {
+        Btc::htlc_mempool_claim(self, utxo)
+    }
+    fn wallet_balance_sat(&self) -> Result<u64, String> {
+        Btc::wallet_balance_sat(self)
     }
     fn utxo_unspent(&self, utxo: &HtlcUtxo) -> Result<Option<bool>, String> {
         Btc::utxo_unspent(self, utxo)
@@ -1064,6 +1181,7 @@ pub mod hdwallet;
 pub mod selfcustody;
 pub mod swap;
 pub mod txbuilder;
+pub mod usdt;
 pub mod wallet_flows;
 pub mod watcher;
 pub mod zcrypt;
@@ -1104,6 +1222,60 @@ mod key_input_tests {
         assert!(Key::try_from_bytes(&[0u8; 32]).is_err());
         assert!(Key::try_from_bytes(&[0xFF; 32]).is_err());
         assert!(Key::try_from_bytes(&[7u8; 32]).is_ok());
+    }
+
+    fn spend_of(utxo: &HtlcUtxo, items: &[&[u8]]) -> Transaction {
+        let mut w = Witness::new();
+        for i in items {
+            w.push(i);
+        }
+        Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn { previous_output: utxo.outpoint, script_sig: ScriptBuf::new(), sequence: HTLC_SPEND_SEQUENCE, witness: w }],
+            output: vec![],
+        }
+    }
+
+    #[test]
+    fn mempool_claim_preimage_is_taken_only_from_a_claim_of_this_htlc() {
+        let preimage = [0x42u8; 32];
+        let lock = zcrypt_core::nullifier::htlc_hashlock(&preimage);
+        let (claim, refund) = (Key::from_bytes(&[3u8; 32]), Key::from_bytes(&[4u8; 32]));
+        let script = htlc_script(&lock, &claim.pk, &refund.pk, 500);
+        let utxo = HtlcUtxo {
+            outpoint: OutPoint { txid: Txid::from_byte_array([9u8; 32]), vout: 1 },
+            value: Amount::from_sat(50_000),
+            script: script.clone(),
+        };
+        let sig = [0x30u8; 71];
+        // Claim branch: [sig, preimage, 1, script].
+        let tx = spend_of(&utxo, &[&sig, &preimage, &[1u8], script.as_bytes()]);
+        assert_eq!(htlc_claim_preimage_in_tx(&tx, &utxo).unwrap(), Some(preimage.to_vec()));
+        // Refund branch: [sig, empty, script].
+        let tx = spend_of(&utxo, &[&sig, &[], script.as_bytes()]);
+        assert_eq!(htlc_claim_preimage_in_tx(&tx, &utxo).unwrap(), None);
+        // 32 bytes that do not open this script's hashlock are not its preimage.
+        let tx = spend_of(&utxo, &[&sig, &[0x43u8; 32], &[1u8], script.as_bytes()]);
+        assert_eq!(htlc_claim_preimage_in_tx(&tx, &utxo).unwrap(), None);
+        // A tx that spends another outpoint says nothing about this HTLC.
+        let other = HtlcUtxo { outpoint: OutPoint { txid: Txid::from_byte_array([8u8; 32]), vout: 1 }, ..utxo.clone() };
+        let tx = spend_of(&other, &[&sig, &preimage, &[1u8], script.as_bytes()]);
+        assert_eq!(htlc_claim_preimage_in_tx(&tx, &utxo).unwrap(), None);
+    }
+
+    #[test]
+    fn own_sends_lookup_skips_abandoned_conflicted_and_foreign_entries() {
+        let txid = "0909090909090909090909090909090909090909090909090909090909090909";
+        let entries = serde_json::json!([
+            { "category": "send", "address": "bc1qhtlc", "txid": txid, "vout": 2, "amount": -0.0005, "confirmations": 0 },
+            { "category": "send", "address": "bc1qhtlc", "txid": txid, "vout": 3, "amount": -0.0005, "confirmations": 0, "abandoned": true },
+            { "category": "send", "address": "bc1qhtlc", "txid": txid, "vout": 4, "amount": -0.0005, "confirmations": -1 },
+            { "category": "send", "address": "bc1qother", "txid": txid, "vout": 5, "amount": -0.0005, "confirmations": 0 },
+            { "category": "receive", "address": "bc1qhtlc", "txid": txid, "vout": 6, "amount": 0.0005, "confirmations": 0 },
+        ]);
+        let got = own_sends_to(entries.as_array().unwrap(), "bc1qhtlc");
+        assert_eq!(got, vec![(Txid::from_str(txid).unwrap(), 2, 50_000)]);
     }
 
     #[test]

@@ -128,10 +128,17 @@ fn encrypt_padded<const L: usize>(
     recipient: &RecipientPublic,
     plaintext: &[u8],
 ) -> KemCiphertext {
-    let mut rng = rand::thread_rng();
+    encrypt_padded_with::<L>(recipient, plaintext, &mut rand::thread_rng())
+}
+
+fn encrypt_padded_with<const L: usize>(
+    recipient: &RecipientPublic,
+    plaintext: &[u8],
+    rng: &mut (impl RngCore + rand::CryptoRng),
+) -> KemCiphertext {
     let (ct, ss_pq) = recipient
         .mlkem
-        .encapsulate(&mut rng)
+        .encapsulate(rng)
         .expect("ml-kem encapsulate");
     let mlkem_ct = ct.as_slice().to_vec();
     let ek_bytes = ek_to_bytes(&recipient.mlkem);
@@ -168,6 +175,15 @@ fn decrypt_padded<const L: usize>(dk: &Dk, ek: &Ek, ct: &KemCiphertext) -> Optio
 /// Encrypt an on-chain note to a recipient (sender side).
 pub fn encrypt(recipient: &RecipientPublic, plaintext: &[u8]) -> KemCiphertext {
     encrypt_padded::<PAD_LEN>(recipient, plaintext)
+}
+
+/// Encrypt an on-chain note with randomness drawn from `seed`, so the same inputs always
+/// give the same bytes. ONLY for a note whose contents are public anyway (a bridge mint,
+/// where value and blind derive from the deposit): whoever knows the seed can decrypt it.
+/// It lets every co-signer rebuild the note and refuse one the recipient could not read.
+pub fn encrypt_seeded(recipient: &RecipientPublic, plaintext: &[u8], seed: &[u8; 32]) -> KemCiphertext {
+    use rand::SeedableRng;
+    encrypt_padded_with::<PAD_LEN>(recipient, plaintext, &mut rand_chacha::ChaCha20Rng::from_seed(*seed))
 }
 
 /// Decrypt an on-chain note (recipient side).

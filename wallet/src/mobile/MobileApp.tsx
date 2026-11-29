@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { call, clearSensitiveClipboard } from "../lib/api";
+import { appVisibility, call, clearSensitiveClipboard, LOCKED_EVENT } from "../lib/api";
 import { authError, Icon, IconName, lockMessage, PinPad, Sheet } from "./ui";
 import Onboarding from "./Onboarding";
 import Lock from "./Lock";
@@ -246,6 +246,37 @@ export default function MobileApp() {
     setTab("home");
     setPhase("lock");
   }, []);
+
+  // Auto-lock. The backend keeps the clock: it is told when the app leaves the screen
+  // and when it returns, and locks the wallet if it was away longer than the setting.
+  // This shell only shows the lock screen when that has happened.
+  useEffect(() => {
+    if (phase !== "ready") return;
+    const showLock = () => {
+      void clearSensitiveClipboard();
+      pinReq?.resolve(false);
+      setPinReq(null);
+      setTab("home");
+      setPhase("lock");
+    };
+    const onVisibility = () => {
+      appVisibility(document.visibilityState === "hidden")
+        .then((locked) => locked && showLock())
+        .catch(() => {});
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    let un: (() => void) | null = null;
+    let gone = false;
+    listen(LOCKED_EVENT, showLock)
+      .then((u) => (gone ? u() : (un = u)))
+      .catch(() => {});
+    return () => {
+      gone = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (un) un();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase]);
 
   const api: AuthApi = { status, refreshStatus, confirm, askPin, lock, toast };
 

@@ -113,9 +113,12 @@ services:
       EXPLORER_DOMAIN: ${EXPLORER_DOMAIN:-explorer.localhost}
       RPC_DOMAIN: ${RPC_DOMAIN:-rpc.localhost}
       SALE_DOMAIN: ${SALE_DOMAIN:-buy.localhost}
+      USDT_DOMAIN: ${USDT_DOMAIN:-usdt.localhost}
+      USDT_PEER_IPS: ${USDT_PEER_IPS:-127.0.0.1}
       ACME_EMAIL: ${ACME_EMAIL:-}
     volumes:
       - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./usdt-sidecar/usdt.caddy:/etc/caddy/usdt.caddy:ro
       - caddy-data:/data
       - caddy-config:/config
     networks:
@@ -208,10 +211,18 @@ services:
       SALE_PRICE_SATS: ${SALE_PRICE_SATS:-0}
       SALE_MIN_SATS: ${SALE_MIN_SATS:-20000}
       SALE_MAX_SATS: ${SALE_MAX_SATS:-100000000}
-      SALE_MIN_CONF: ${SALE_MIN_CONF:-1}
+      # Bitcoin confirmations before a payout: the floor for every order, then 3 from
+      # SALE_CONF3_SATS and 6 from SALE_CONF6_SATS (0 switches a tier off).
+      SALE_MIN_CONF: ${SALE_MIN_CONF:-2}
+      SALE_CONF3_SATS: ${SALE_CONF3_SATS:-1000000}
+      SALE_CONF6_SATS: ${SALE_CONF6_SATS:-10000000}
       SALE_TTL_SECS: ${SALE_TTL_SECS:-86400}
       SALE_POLL_SECS: ${SALE_POLL_SECS:-20}
       ESPLORA_URL: ${SALE_ESPLORA_URL:-https://blockstream.info/api}
+      # Second, independent Bitcoin source: a payment counts only while both agree. Set
+      # SALE_ESPLORA_URL_2= (empty) in .env to run on one source; on a network other than
+      # mainnet point it at that network or empty it, or nothing is ever paid.
+      ESPLORA_URL_2: ${SALE_ESPLORA_URL_2-https://mempool.space/api}
       # Dollars per bitcoin for the implied dollar price wallets show: a JSON feed with a
       # "USD" field, polled every 5 minutes, or a fixed number in SALE_BTC_USD.
       SALE_BTC_USD_URL: ${SALE_BTC_USD_URL:-https://mempool.space/api/v1/prices}

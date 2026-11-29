@@ -36,6 +36,22 @@
 //!                           it always floors at the network minimum. The BTC lock the
 //!                           daemon funds is derived to expire before the escrow, with slack.
 //!   WATCHER_FEE_TARGET      claim fee confirmation target   (default 1 = aggressive)
+//!   WATCHER_SOLVENCY_GUARD  off | warn | enforce. The solvency stop: every tick compares the
+//!                           zBTC supply on ZCrypt with the BTC this daemon can account for
+//!                           (operator wallet balance, minted deposits not yet swept, redeem
+//!                           HTLCs funded and not yet finalized, plus
+//!                           WATCHER_RESERVE_OFFLINE_SATS). `enforce` funds no NEW redeem while
+//!                           the supply exceeds that by more than the tolerance (sweeps,
+//!                           refunds and finalizes continue) and also pauses when the supply
+//!                           or the balance cannot be read. `warn` only logs. Default: warn on
+//!                           bitcoin, off elsewhere. The daemon's view is a lower bound: it
+//!                           does not see reserve BTC kept outside this wallet, and the miner
+//!                           fees the reserve has paid are a permanent gap unless topped up,
+//!                           so set the two values below before choosing `enforce`.
+//!   WATCHER_SOLVENCY_TOLERANCE_SATS  shortfall still tolerated (default 100000 = 0.001 BTC).
+//!   WATCHER_RESERVE_OFFLINE_SATS     reserve BTC held outside the operator wallet, e.g. cold
+//!                           storage (default 0). Taken on the operator's word: keep it
+//!                           current, an overstated value blinds the check.
 //!   ZCRYPT_CHAIN_ID         chain id to bind txs to         (default zcrypt-1)
 //!
 //!   bridge_watcher --print-reserve-pk   print the 33-byte compressed reserve pubkey (hex)
@@ -56,7 +72,8 @@ use std::time::Duration;
 
 use zcrypt_bridge::watcher::{
     btc_rpc_url_policy, zc_rpc_url_policy, finalize_margin_policy, fresh_state_guard, previous_reserve_keys_from_env, reserve_key_from_env, seed_cursor,
-    watcher_tick_persisting, FeeBumper, InstanceLock, WatcherState, SCAN_BLOCKS_PER_TICK, SCAN_PERSIST_EVERY,
+    solvency_mode_policy, watcher_tick_guarded, FeeBumper, InstanceLock, SolvencyGuard, SolvencyMode, WatcherState, SCAN_BLOCKS_PER_TICK,
+    SCAN_PERSIST_EVERY,
 };
 use zcrypt_bridge::zcrypt::Zcrypt;
 use zcrypt_bridge::{swap, Btc};
@@ -184,12 +201,56 @@ fn main() {
     let min_lock_secs = swap::min_user_claim_blocks(net) * swap::BTC_BLOCK_TIME_SECS + swap::redeem_slack_secs(net, swap::min_user_claim_blocks(net));
     assert!(margin * swap::ZC_BLOCK_TIME_SECS >= min_lock_secs, "margin below the network floor (policy bug)");
     let fee_target: u32 = env("WATCHER_FEE_TARGET", "1").parse().unwrap_or(1);
+    // The solvency stop (see WATCHER_SOLVENCY_GUARD above). An unknown mode or an unparseable
+    // amount is refused: a typo must not silently turn the check off or zero a limit.
+    let sats_env = |k: &str, d: u64| -> u64 {
+        match std::env::var(k) {
+            Err(_) => d,
+            Ok(v) => v.trim().parse().unwrap_or_else(|_| {
+                eprintln!("[bridge-watcher] {k}: {v:?} is not a whole number of satoshis");
+                std::process::exit(2);
+            }),
+        }
+    };
+    let solvency = match solvency_mode_policy(net, std::env::var("WATCHER_SOLVENCY_GUARD").ok().as_deref()) {
+        Ok(mode) => SolvencyGuard {
+            mode,
+            tolerance_sat: sats_env("WATCHER_SOLVENCY_TOLERANCE_SATS", 100_000),
+            offline_reserve_sat: sats_env("WATCHER_RESERVE_OFFLINE_SATS", 0),
+        },
+        Err(e) => {
+            eprintln!("[bridge-watcher] {e}");
+            std::process::exit(2);
+        }
+    };
+    if net == bitcoin::Network::Bitcoin && solvency.mode == SolvencyMode::Off {
+        eprintln!("[bridge-watcher] WARNING: the solvency stop is OFF on mainnet (WATCHER_SOLVENCY_GUARD=off)");
+    }
+    // Redeem claims are read from this node's mempool as well as from blocks, which needs
+    // `gettxspendingprevout` (Bitcoin Core 24+). Probe it once with an outpoint nobody spends.
+    {
+        use bitcoin::hashes::Hash as _;
+        let probe = zcrypt_bridge::HtlcUtxo {
+            outpoint: bitcoin::OutPoint { txid: bitcoin::Txid::all_zeros(), vout: 0 },
+            value: bitcoin::Amount::ZERO,
+            script: bitcoin::ScriptBuf::new(),
+        };
+        if let Err(e) = zcrypt_bridge::BtcBackend::htlc_mempool_claim(&operator_btc, &probe) {
+            eprintln!(
+                "[bridge-watcher] WARNING: unconfirmed redeem claims cannot be read from this bitcoind's mempool ({e}).                  A claim is then only seen once mined; upgrade to Bitcoin Core 24 or newer."
+            );
+        }
+    }
 
     eprintln!(
-        "[bridge-watcher] zBTC asset {asset}, reserve pubkey {reserve_pk_hex} (+{} retired), state {}, poll {}s, finalize margin {margin} ZC blocks",
+        "[bridge-watcher] zBTC asset {asset}, reserve pubkey {reserve_pk_hex} (+{} retired), state {}, poll {}s, finalize margin {margin} ZC blocks, \
+         solvency stop {:?} (tolerance {} sats, declared offline reserve {} sats)",
         previous.len(),
         state_path.display(),
-        poll.as_secs()
+        poll.as_secs(),
+        solvency.mode,
+        solvency.tolerance_sat,
+        solvency.offline_reserve_sat
     );
 
     // Single instance per state file (audit H5): two daemons on one wallet would double-fund.
@@ -242,13 +303,26 @@ fn main() {
         saved
     };
     let bumper: &dyn FeeBumper = &operator_btc;
+    // A warn-only solvency finding repeats every tick while it lasts: print it at most
+    // once per SOLVENCY_WARN_EVERY.
+    const SOLVENCY_WARN_EVERY: Duration = Duration::from_secs(600);
+    let mut solvency_warned_at: Option<std::time::Instant> = None;
     loop {
         let cursor_before = state.cursor;
-        match watcher_tick_persisting(
+        match watcher_tick_guarded(
             &mut state, &zc, &operator_btc, &keys, &shield_dest, asset, margin, fee_target, Some(bumper), Some(SCAN_BLOCKS_PER_TICK),
-            &persist,
+            &solvency, &persist,
         ) {
             Ok(r) => {
+                if let Some(w) = &r.solvency_warning {
+                    if solvency_warned_at.is_none_or(|t| t.elapsed() >= SOLVENCY_WARN_EVERY) {
+                        eprintln!("[bridge-watcher] *** SOLVENCY: {w} ***");
+                        solvency_warned_at = Some(std::time::Instant::now());
+                    }
+                }
+                if r.redeem_funding_paused {
+                    eprintln!("[bridge-watcher] *** SOLVENCY STOP: new redeem fundings are paused this tick (details below) ***");
+                }
                 if r.swept + r.locked + r.finalized + r.refunded + r.reanchored + r.resumed + r.deferred + r.at_risk + r.critical + r.rejected > 0
                     || r.pause_new_shields
                     || !r.errors.is_empty()

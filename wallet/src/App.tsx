@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
-import { call, fmt, trunc, copySensitive, clearSensitiveClipboard } from "./lib/api";
+import { call, fmt, trunc, copySensitive, clearSensitiveClipboard, noteActivity, LOCKED_EVENT, type RewardNotice } from "./lib/api";
 import { listen } from "@tauri-apps/api/event";
 import Balance from "./components/Balance";
 import Send from "./components/Send";
@@ -25,6 +25,7 @@ interface WalletHealth {
   pending_secrets: number;
   pending_deposits: number;
   pending_redeems: number;
+  reward_notice?: RewardNotice | null;
 }
 
 interface PendingSecret {
@@ -226,6 +227,38 @@ export default function App() {
     setMode("unlock");
   }
 
+  // Auto-lock. The backend keeps the clock and locks by itself; this window only says
+  // when the owner is here (a click, a key, the wheel, at most once every 15 s) and
+  // shows the unlock screen when the backend says it has locked.
+  useEffect(() => {
+    if (mode !== "ready") return;
+    let last = 0;
+    const seen = () => {
+      const now = Date.now();
+      if (now - last < 15_000) return;
+      last = now;
+      noteActivity().catch(() => {});
+    };
+    seen();
+    const events = ["pointerdown", "keydown", "wheel"] as const;
+    events.forEach((e) => window.addEventListener(e, seen, { passive: true }));
+    let un: (() => void) | null = null;
+    let gone = false;
+    listen(LOCKED_EVENT, () => {
+      void clearSensitiveClipboard();
+      setPw("");
+      setErr("");
+      setMode("unlock");
+    })
+      .then((u) => (gone ? u() : (un = u)))
+      .catch(() => {});
+    return () => {
+      gone = true;
+      events.forEach((e) => window.removeEventListener(e, seen));
+      if (un) un();
+    };
+  }, [mode]);
+
   // ---------- onboarding ----------
   if (mode === "loading") {
     return (
@@ -398,6 +431,11 @@ export default function App() {
       {health?.save_error && (
         <div className="msg err" style={{ margin: "0.6rem 1rem 0" }}>
           <b>Wallet could not save to disk.</b> {health.save_error}
+        </div>
+      )}
+      {health?.reward_notice && (
+        <div className={health.reward_notice.warn ? "msg err" : "msg ok"} style={{ margin: "0.6rem 1rem 0" }}>
+          {health.reward_notice.text}
         </div>
       )}
       {secrets.length > 0 && (

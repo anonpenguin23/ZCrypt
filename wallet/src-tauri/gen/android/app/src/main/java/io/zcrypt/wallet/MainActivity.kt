@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.enableEdgeToEdge
 import java.io.File
 import java.io.InputStream
@@ -11,6 +12,9 @@ import java.io.InputStream
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
+    // Keep the wallet out of screenshots, screen recordings and the recents thumbnail:
+    // the recovery phrase and private keys are shown in this window.
+    window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
     super.onCreate(savedInstanceState)
     stashOpenedFile(intent)
   }

@@ -9,6 +9,7 @@
 mod chain;
 mod mobile_auth;
 mod privfs;
+mod usdt;
 
 use zeroize::Zeroizing;
 
@@ -478,6 +479,8 @@ struct Wallet {
     /// BTC to zBTC deposits started but not yet completed (resumable, see `bridge_recover`).
     pending_deposits: Vec<PendingDeposit>,
     pending_redeems: Vec<PendingRedeemRec>,
+    /// zUSDT to USDT withdrawals, in flight and finished (see `usdt.rs`).
+    usdt_redeems: Vec<usdt::UsdtRedeemRec>,
     pending_swaps: Vec<PendingSwap>,
     pending_secrets: Vec<PendingSecret>,
     next_secret_id: u64,
@@ -506,6 +509,7 @@ impl Wallet {
             escrows: vec![],
             pending_deposits: vec![],
             pending_redeems: vec![],
+            usdt_redeems: vec![],
             pending_swaps: vec![],
             pending_secrets: vec![],
             next_secret_id: 1,
@@ -574,6 +578,23 @@ impl Wallet {
         v
     }
 
+    /// Reward keys whose FIRST claim this wallet has not seen on chain: the keys of its
+    /// own bonds and delegations with no claim recorded by the scan. The main account's
+    /// key is included only when a legacy bond or delegation actually used it, so a
+    /// wallet that never staked has nothing here and nothing to ask the node about.
+    fn first_claim_candidates(&self) -> Vec<RewardKey> {
+        let mut v: Vec<RewardKey> = self
+            .action_keys
+            .iter()
+            .filter(|a| a.kind == "bond" || a.kind == "delegate")
+            .map(|a| RewardKey { index: if a.legacy { 0 } else { a.index }, legacy: a.legacy })
+            .filter(|k| self.claim_counters.get(&pk_hex(&self.reward_account(*k).pubkey())).copied().unwrap_or(0) == 0)
+            .collect();
+        v.sort_unstable_by_key(|k| (k.legacy, k.index));
+        v.dedup();
+        v
+    }
+
     /// The stealth sub-account at HD `index`.
     fn key_at(&self, index: u32) -> Account {
         self.account.stealth(index)
@@ -613,7 +634,8 @@ impl Wallet {
         let t = self.tick();
         // ZCRYPT is 6 decimals; every shielded asset is standardized to 8. So the UI can
         // format each row with the right scale instead of assuming ZCRYPT everywhere.
-        let decimals = if asset_id == zcrypt_shield::ASSET_ZCRYPT { 6 } else { 8 };
+        // An asset the registry has told us about uses its own scale (zUSDT has 6).
+        let decimals = if asset_id == zcrypt_shield::ASSET_ZCRYPT { 6 } else { self.asset_meta.get(&asset_id).map(|m| m.1).unwrap_or(8) };
         self.history.insert(
             0,
             HistItem {
@@ -731,6 +753,253 @@ struct AppState {
     /// Progress of the Settings "rebuild index from genesis" job. Survives leaving
     /// the tab; the screen polls it.
     index_job: Mutex<IndexJob>,
+    /// What the automatic first reward claim last did or refused to do, for the status
+    /// line (see `auto_first_claim`).
+    reward_notice: Mutex<Option<RewardNotice>>,
+}
+
+// ---------------------------------------------------------------------------
+// Session: auto-lock, and the phone's confirmation before a payment
+// ---------------------------------------------------------------------------
+mod session {
+    //! Two things the backend decides by itself instead of leaving to the screens.
+    //!
+    //! Auto-lock. The desktop wallet locks after `auto_lock_minutes` without input (the
+    //! window reports clicks and keys with `note_activity`; a send or proof that just
+    //! finished counts too). The phone locks once it has been in the background that
+    //! long. On both, a process that was suspended for longer than the setting (a
+    //! sleeping laptop, an app the system froze) locks when it wakes. 0 switches it off.
+    //!
+    //! Confirmation. On a phone `mobile_confirm` (Face ID or the PIN) leaves a one-time
+    //! grant here. A command that moves value takes the grant or is refused, so a
+    //! payment cannot be made by calling the command without the check.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    /// How often the watcher looks.
+    pub const TICK_S: u64 = 5;
+    /// A hold on the wallet this long is an operation (a proof, a broadcast), not a readout.
+    pub const LONG_OP: Duration = Duration::from_secs(2);
+    /// How long a confirmation stays good. It covers bringing the wallet up to date
+    /// before the payment; the send screen asks again if that took longer.
+    pub const CONFIRM_TTL: Duration = Duration::from_secs(60);
+    /// The refusal a payment command gives without a confirmation. The send screen keys
+    /// on the `confirm:` prefix.
+    pub const CONFIRM_NEEDED: &str = "confirm:this payment needs your PIN or biometric check first";
+
+    /// Commands that move value out of the wallet or commit it (a payment, a withdrawal,
+    /// a swap, a stake, a redeem). On a phone each one consumes a confirmation.
+    pub const SPEND_COMMANDS: &[&str] = &[
+        "send_onchain",
+        "send_stealth",
+        "send_coin",
+        "create_bearer",
+        "withdraw_btc",
+        "bond_validator",
+        "bond_validator_signed",
+        "delegate_validator",
+        "swap_asset_start",
+        "swap_asset_accept",
+        "swap_shield_btc",
+        "swap_redeem_btc",
+        "usdt_redeem",
+    ];
+
+    pub fn default_auto_lock_minutes() -> u32 {
+        if cfg!(mobile) {
+            2
+        } else {
+            10
+        }
+    }
+
+    static AUTO_LOCK_S: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    pub fn set_auto_lock_minutes(minutes: u32) {
+        AUTO_LOCK_S.store(u64::from(minutes) * 60, Ordering::Relaxed);
+    }
+
+    fn auto_lock_s() -> u64 {
+        match AUTO_LOCK_S.load(Ordering::Relaxed) {
+            u64::MAX => u64::from(default_auto_lock_minutes()) * 60, // settings not read yet
+            s => s,
+        }
+    }
+
+    /// A moment on both clocks. The monotonic clock cannot be set by the user but stops
+    /// while the device sleeps; the wall clock keeps going. Elapsed time is whichever
+    /// says more, so neither sleeping nor setting the clock back makes time stand still.
+    #[derive(Clone, Copy)]
+    struct Stamp {
+        mono: Instant,
+        wall: u64,
+    }
+
+    impl Stamp {
+        fn now() -> Stamp {
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            Stamp { mono: Instant::now(), wall }
+        }
+        fn secs_until(&self, later: &Stamp) -> u64 {
+            later.mono.saturating_duration_since(self.mono).as_secs().max(later.wall.saturating_sub(self.wall))
+        }
+    }
+
+    struct Clock {
+        activity: Stamp,
+        /// Since when the app has been in the background (phone), if it is.
+        background: Option<Stamp>,
+        /// The watcher's previous look.
+        tick: Stamp,
+    }
+
+    static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+
+    fn with_clock<T>(f: impl FnOnce(&mut Clock, Stamp) -> T) -> T {
+        let now = Stamp::now();
+        let mut g = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.get_or_insert(Clock { activity: now, background: None, tick: now }), now)
+    }
+
+    /// The owner did something (or the wallet was just opened).
+    pub fn touch() {
+        with_clock(|c, now| c.activity = now);
+    }
+
+    /// The app went to the background (`true`) or came back.
+    pub fn set_background(hidden: bool) {
+        with_clock(|c, now| match (hidden, c.background) {
+            (true, None) => c.background = Some(now),
+            (false, _) => c.background = None,
+            _ => {}
+        });
+    }
+
+    /// Whether the wallet is due to lock now. Called by the watcher every `TICK_S` and
+    /// when the app returns to the foreground.
+    pub fn lock_due() -> bool {
+        with_clock(|c, now| {
+            let gap = c.tick.secs_until(&now);
+            c.tick = now;
+            due(auto_lock_s(), cfg!(mobile), c.activity.secs_until(&now), c.background.map(|b| b.secs_until(&now)), gap)
+        })
+    }
+
+    /// The rule. `idle_s`: since the last activity. `background_s`: how long the app has
+    /// been in the background, if it is. `gap_s`: since the watcher last looked, which is
+    /// more than a few ticks only when the process itself was suspended.
+    pub fn due(timeout_s: u64, mobile: bool, idle_s: u64, background_s: Option<u64>, gap_s: u64) -> bool {
+        if timeout_s == 0 {
+            return false;
+        }
+        if gap_s >= timeout_s && gap_s > 4 * TICK_S {
+            return true;
+        }
+        if mobile {
+            // An operation that finished while in the background restarts the count.
+            return background_s.is_some_and(|b| b.min(idle_s) >= timeout_s);
+        }
+        idle_s >= timeout_s
+    }
+
+    /// The one-time grant a successful owner check leaves for the next payment.
+    pub struct Grant(Mutex<Option<Instant>>);
+
+    impl Grant {
+        pub const fn new() -> Grant {
+            Grant(Mutex::new(None))
+        }
+        pub fn give(&self, now: Instant) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        }
+        /// Use the grant up. True if there was one and it was fresh.
+        pub fn take(&self, now: Instant) -> bool {
+            let given = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+            given.is_some_and(|t| now.saturating_duration_since(t) <= CONFIRM_TTL)
+        }
+        pub fn revoke(&self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub static CONFIRMED: Grant = Grant::new();
+
+    /// Whether `command` may run. On a phone a payment command consumes the grant; every
+    /// other command, and every command on the desktop, passes.
+    pub fn admit(command: &str, mobile: bool, grant: &Grant, now: Instant) -> Result<(), &'static str> {
+        if mobile && SPEND_COMMANDS.contains(&command) && !grant.take(now) {
+            return Err(CONFIRM_NEEDED);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_desktop_locks_on_idle_and_zero_switches_it_off() {
+            assert!(!due(600, false, 599, None, 5));
+            assert!(due(600, false, 600, None, 5));
+            assert!(!due(0, false, 1_000_000, Some(1_000_000), 1_000_000), "0 disables");
+            // Being in another window is not what counts on the desktop: input is.
+            assert!(!due(600, false, 10, Some(5_000), 5));
+        }
+
+        #[test]
+        fn the_phone_locks_on_time_in_the_background_only() {
+            assert!(!due(120, true, 10_000, None, 5), "in the foreground it stays open");
+            assert!(!due(120, true, 10_000, Some(119), 5));
+            assert!(due(120, true, 10_000, Some(120), 5));
+            // A send that finished 30 s ago while the app was in the background restarts the count.
+            assert!(!due(120, true, 30, Some(500), 5));
+        }
+
+        #[test]
+        fn a_process_that_slept_past_the_setting_locks_when_it_wakes() {
+            assert!(due(600, false, 0, None, 3_600), "laptop woke after an hour");
+            assert!(due(120, true, 0, None, 300), "the app was frozen for five minutes");
+            assert!(!due(600, false, 0, None, 599));
+            // A very short setting is not tripped by an ordinary late tick.
+            assert!(!due(10, false, 0, None, 15));
+        }
+
+        #[test]
+        fn both_clocks_count_and_a_clock_set_back_does_not_rewind() {
+            let a = Stamp { mono: Instant::now(), wall: 1_000 };
+            // The device slept: the monotonic clock stood still, the wall clock moved.
+            assert_eq!(a.secs_until(&Stamp { mono: a.mono, wall: 1_300 }), 300);
+            // The wall clock was set back: the monotonic clock still counts.
+            assert_eq!(a.secs_until(&Stamp { mono: a.mono + Duration::from_secs(90), wall: 400 }), 90);
+        }
+
+        #[test]
+        fn a_phone_payment_needs_a_fresh_confirmation_and_uses_it_up() {
+            let g = Grant::new();
+            let t = Instant::now();
+            assert_eq!(admit("send_onchain", true, &g, t), Err(CONFIRM_NEEDED), "no check, no payment");
+            g.give(t);
+            // Readouts and the sync in between do not use the grant up.
+            assert_eq!(admit("scan_onchain", true, &g, t), Ok(()));
+            assert_eq!(admit("held_assets", true, &g, t), Ok(()));
+            assert_eq!(admit("send_onchain", true, &g, t + Duration::from_secs(20)), Ok(()));
+            assert_eq!(admit("send_onchain", true, &g, t + Duration::from_secs(21)), Err(CONFIRM_NEEDED), "one payment per check");
+            // A stale grant is refused, and is gone after the attempt.
+            g.give(t);
+            assert_eq!(admit("create_bearer", true, &g, t + CONFIRM_TTL + Duration::from_secs(1)), Err(CONFIRM_NEEDED));
+            assert_eq!(admit("create_bearer", true, &g, t), Err(CONFIRM_NEEDED));
+            // Locking takes the grant away.
+            g.give(t);
+            g.revoke();
+            assert_eq!(admit("send_stealth", true, &g, t), Err(CONFIRM_NEEDED));
+            // Every payment command is covered; the desktop is unchanged.
+            for cmd in SPEND_COMMANDS {
+                assert_eq!(admit(cmd, true, &g, t), Err(CONFIRM_NEEDED), "{cmd}");
+                assert_eq!(admit(cmd, false, &g, t), Ok(()), "{cmd}");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -851,6 +1120,8 @@ struct PersistState {
     #[serde(default)]
     pending_redeems: Vec<PendingRedeemRec>,
     #[serde(default)]
+    usdt_redeems: Vec<usdt::UsdtRedeemRec>,
+    #[serde(default)]
     pending_swaps: Vec<PendingSwap>,
     #[serde(default)]
     pending_secrets: Vec<PendingSecret>,
@@ -901,6 +1172,7 @@ fn save_state(w: &Wallet, dir: &str) -> Result<(), String> {
         escrows: w.escrows.clone(),
         pending_deposits: w.pending_deposits.clone(),
         pending_redeems: w.pending_redeems.clone(),
+        usdt_redeems: w.usdt_redeems.clone(),
         pending_swaps: w.pending_swaps.clone(),
         pending_secrets: w.pending_secrets.clone(),
         next_secret_id: w.next_secret_id,
@@ -989,6 +1261,7 @@ fn load_state(w: &mut Wallet, dir: &str) {
     w.escrows = ps.escrows;
     w.pending_deposits = ps.pending_deposits;
     w.pending_redeems = ps.pending_redeems;
+    w.usdt_redeems = ps.usdt_redeems;
     w.pending_swaps = ps.pending_swaps;
     w.pending_secrets = ps.pending_secrets;
     w.next_secret_id = ps.next_secret_id.max(w.pending_secrets.iter().map(|p| p.id + 1).max().unwrap_or(1));
@@ -1054,6 +1327,7 @@ async fn create_wallet(password: String, state: State<'_, AppState>) -> R<Create
         }
         *wallet = Some(w);
     }
+    session::touch();
     ok(out)
 }
 
@@ -1082,6 +1356,7 @@ async fn restore_wallet(password: String, mnemonic: String, state: State<'_, App
             load_state(w, &dir);
         }
     }
+    session::touch();
     ok(CreateResult { address, seed_phrase: String::new() })
 }
 
@@ -1114,6 +1389,9 @@ async fn unlock_wallet(password: String, state: State<'_, AppState>) -> R<bool> 
             load_state(w, &dir);
         }
     }
+    // The idle count starts when the wallet opens, not when it was last used.
+    session::touch();
+    session::set_background(false);
     ok(true)
 }
 
@@ -1127,12 +1405,69 @@ async fn lock_wallet(state: State<'_, AppState>) -> R<bool> {
     // wallet then settler. Pending work moves to the settler; the UI sees a locked wallet.
     let mut wallet = state.wallet.lock().unwrap();
     let mut settler = state.settler.lock().unwrap();
+    lock_into_settler(&mut wallet, &mut settler);
+    ok(true)
+}
+
+/// Lock: drop the unlocked wallet, keeping it as the settler when it still has swaps,
+/// redeems or deposits to finish. The caller holds both mutexes (wallet, then settler).
+fn lock_into_settler(wallet: &mut Option<Wallet>, settler: &mut Option<Wallet>) {
     if let Some(w) = wallet.take() {
         if wallet_has_settle_work(&w) {
             *settler = Some(w);
         }
     }
+    session::CONFIRMED.revoke();
+}
+
+/// Name of the event the backend sends when it locks the wallet on its own.
+const LOCKED_EVENT: &str = "zcrypt-locked";
+
+/// Lock the wallet if the session is past its auto-lock time (see `session`). Returns
+/// whether it locked. Nothing is locked under a running operation: a send proves and
+/// broadcasts while holding the wallet mutex, a scan holds the scan gate, and a bridge
+/// operation is counted; while any of those is busy the lock waits for the next look.
+fn auto_lock_tick(app: &tauri::AppHandle) -> bool {
+    if !session::lock_due() {
+        return false;
+    }
+    let state = app.state::<AppState>();
+    if BRIDGE_OPS_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return false;
+    }
+    let Ok(_scan) = state.scan_gate.try_lock() else { return false };
+    {
+        let Ok(mut wallet) = state.wallet.try_lock() else { return false };
+        if wallet.is_none() {
+            return false; // already locked
+        }
+        let mut settler = state.settler.lock().unwrap();
+        lock_into_settler(&mut wallet, &mut settler);
+    }
+    let _ = app.emit(LOCKED_EVENT, ());
+    true
+}
+
+/// The window saw a click or a key: the owner is here.
+#[tauri::command]
+async fn note_activity() -> R<bool> {
+    session::touch();
     ok(true)
+}
+
+/// The app went to the background (`hidden`) or came back. Coming back first applies the
+/// auto-lock rule to the time spent away. Returns whether the wallet is locked now, so
+/// the screen can show the lock without waiting for the event.
+#[tauri::command]
+async fn app_visibility(hidden: bool, app: tauri::AppHandle, state: State<'_, AppState>) -> R<bool> {
+    if hidden {
+        session::set_background(true);
+    } else {
+        auto_lock_tick(&app);
+        session::set_background(false);
+    }
+    // A wallet that is busy right now is not locked.
+    ok(state.wallet.try_lock().map(|w| w.is_none()).unwrap_or(false))
 }
 
 fn save_wallet_result(state: &State<AppState>, w: &Wallet, dir: &str) {
@@ -1157,9 +1492,16 @@ fn with_wallet<T>(state: &State<AppState>, f: impl FnOnce(&mut Wallet) -> Result
     let dir = state.data_dir.lock().unwrap().clone();
     let mut g = state.wallet.lock().unwrap();
     if let Some(w) = g.as_mut() {
+        let started = std::time::Instant::now();
         let r = f(w);
         if r.is_ok() {
             save_wallet_result(state, w, &dir);
+        }
+        // A proof or a broadcast the owner asked for just finished: that is activity, so
+        // the auto-lock does not close the wallet over the result. Background settlement
+        // is not the owner.
+        if started.elapsed() >= session::LONG_OP && !SETTLE_SCOPE.with(|c| c.get()) {
+            session::touch();
         }
         return r;
     }
@@ -2391,6 +2733,14 @@ struct Settings {
     /// quote and an order. Remote desks must be https (same policy as the node URL).
     #[serde(default = "default_sale_url")]
     sale_url: String,
+    /// Lock the wallet after this many minutes: without input on the desktop, in the
+    /// background on a phone. 0 never locks on its own. Default 10 (desktop), 2 (phone).
+    #[serde(default = "session::default_auto_lock_minutes")]
+    auto_lock_minutes: u32,
+    /// Make the first claim on a new reward key as soon as it reaches 1 ZCRYPT, at sync
+    /// time (see `auto_first_claim`). Default on.
+    #[serde(default = "default_true")]
+    auto_first_claim: bool,
 }
 fn default_true() -> bool {
     true
@@ -2443,6 +2793,8 @@ impl Default for Settings {
             tor_proxy: default_tor_proxy(),
             broadcast_jitter: true,
             sale_url: default_sale_url(),
+            auto_lock_minutes: session::default_auto_lock_minutes(),
+            auto_first_claim: true,
         }
     }
 }
@@ -2982,6 +3334,7 @@ fn apply_transport(s: &Settings) {
         zcrypt_bridge::set_tor(tor_raw_proxy(s).map(|p| chain::socks_isolated(&p, "bridge")));
     }
     chain::set_broadcast_jitter(s.broadcast_jitter);
+    session::set_auto_lock_minutes(s.auto_lock_minutes);
 }
 
 #[tauri::command]
@@ -3971,7 +4324,20 @@ fn do_shield_send_raw(
             String::new()
         };
         if let Some(com) = reshape_com {
-            w.hist_suppress.insert(com);
+            // The merged coin is the wallet's own: record it now. Leaving it to the scan
+            // that follows lost it whenever that scan read the node's height one block
+            // before the merge was visible. The balance check then saw neither the two
+            // coins just spent nor the one that replaced them, and refused a send the
+            // wallet could cover as "insufficient balance".
+            let mine = w.account.own_asset_coin(amount, blind_r, asset_id);
+            if mine.commitment() == com {
+                if !w.coins.iter().any(|c| c.coin.commitment() == com) {
+                    let born = tip_or(&url, w);
+                    w.coins.push(CoinRec::new(mine, born));
+                }
+            } else {
+                w.hist_suppress.insert(com);
+            }
         } else {
             w.push_hist("send", -(amount as i64), short(recipient), asset_id);
             w.push_receipt(
@@ -4801,7 +5167,7 @@ fn reconcile_escrow_states(state: &State<AppState>, url: &str) -> Vec<String> {
             g.as_ref().is_some_and(|w| {
                 !w.pending_redeems.iter().any(|r| {
                     r.escrow_id_hex.as_deref() == Some(e.id_hex.as_str()) || (r.escrow_id_hex.is_none() && r.hashlock_hex == e.hashlock_hex)
-                })
+                }) && !w.usdt_redeems.iter().any(|r| r.hashlock_hex == e.hashlock_hex)
             })
         };
         if e.role == "refund" && e.timeout > tip && !orphan_burn {
@@ -4885,7 +5251,9 @@ fn reconcile_escrow_states(state: &State<AppState>, url: &str) -> Vec<String> {
                         let born = tip as i64;
                         let amount = coin.value;
                         w.coins.push(CoinRec::new(coin, born));
+                        let usdt_refund = e.kind == "burn" && w.usdt_redeems.iter().any(|r| r.hashlock_hex == e.hashlock_hex);
                         let label = match (e.kind.as_str(), e.role.as_str()) {
+                            ("burn", _) if usdt_refund => "withdrawal not paid: zUSDT refunded",
                             ("burn", _) => "redeem escrow expired: zBTC refunded",
                             ("swap", "refund") => "swap refund",
                             ("swap", "claim") => "swap received",
@@ -4903,6 +5271,9 @@ fn reconcile_escrow_states(state: &State<AppState>, url: &str) -> Vec<String> {
             }
             // The records that were waiting on this escrow are done with it.
             if e.kind == "burn" && e.role == "refund" {
+                if let Some(r) = w.usdt_redeems.iter_mut().find(|r| r.hashlock_hex == e.hashlock_hex) {
+                    r.status = if credit { "refunded" } else { "paid" }.into();
+                }
                 w.pending_redeems.retain(|r| r.escrow_id_hex.as_deref() != Some(e.id_hex.as_str()));
             }
             if e.kind == "swap" && e.role == "refund" {
@@ -5228,6 +5599,10 @@ async fn scan_onchain(state: State<'_, AppState>) -> R<usize> {
         }
     }
     drop(gate);
+    // A reward key that has just become claimable for the first time is claimed now.
+    if n.is_ok() {
+        auto_first_claim(&state);
+    }
     n
 }
 
@@ -5731,7 +6106,7 @@ fn submit_bond(
 /// The consensus key this wallet runs a validator with: ed25519, derived from the recovery
 /// phrase under its own domain tag, so it restores with the phrase and is never copied back
 /// from a node. The node imports it once, at install time, through `VALIDATOR_KEY` in its
-/// `.env` (see `validator_identity`). After that every staking action is a wallet action.
+/// `.env` (see `validator_node_key`). After that every staking action is a wallet action.
 fn validator_signing_key(w: &Wallet) -> ed25519_dalek::SigningKey {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
@@ -5767,9 +6142,6 @@ fn cometbft_key_file(sk: &ed25519_dalek::SigningKey) -> String {
 struct ValidatorIdentity {
     /// Consensus public key (hex), the validator's id on chain.
     pubkey_hex: String,
-    /// The line to put in the node's `.env` before its first start. SECRET: it is the
-    /// validator's signing key (base64 of priv_validator_key.json).
-    env_line: String,
     /// Whether this key is in the active set right now.
     bonded: bool,
     /// Current stake (base units) and commission when bonded.
@@ -5796,20 +6168,15 @@ struct ValidatorIdentity {
     delegation_count: u32,
 }
 
-/// This wallet's validator identity and its current on-chain state.
+/// This wallet's validator identity and its current on-chain state. Public data only: the
+/// signing key itself is given out by [`validator_node_key`], behind the password.
 #[tauri::command]
 async fn validator_identity(state: State<'_, AppState>) -> R<ValidatorIdentity> {
     let url = node_url(&state)?;
-    let (pubkey_hex, env_line) = {
+    let pubkey_hex = {
         let g = state.wallet.lock().unwrap();
         let w = g.as_ref().ok_or("wallet is locked")?;
-        let sk = validator_signing_key(w);
-        use base64::Engine as _;
-        let file = cometbft_key_file(&sk);
-        (
-            hex::encode(sk.verifying_key().to_bytes()),
-            format!("VALIDATOR_KEY={}", base64::engine::general_purpose::STANDARD.encode(file.as_bytes())),
-        )
+        hex::encode(validator_signing_key(w).verifying_key().to_bytes())
     };
     let mut bonded = false;
     let mut stake = 0u64;
@@ -5834,7 +6201,6 @@ async fn validator_identity(state: State<'_, AppState>) -> R<ValidatorIdentity> 
     let profile = validator_participation(&url, &pubkey_hex);
     ok(ValidatorIdentity {
         pubkey_hex,
-        env_line,
         bonded,
         stake,
         commission_pct,
@@ -5845,6 +6211,27 @@ async fn validator_identity(state: State<'_, AppState>) -> R<ValidatorIdentity> 
         delegated: profile.delegated,
         delegation_count: profile.delegation_count,
     })
+}
+
+/// The line to put in the node's `.env` before its first start: `VALIDATOR_KEY=` and the
+/// base64 of `priv_validator_key.json`. SECRET: whoever holds it can sign blocks as this
+/// validator. The Rewards screen asks for it only when the user chooses to see or copy it,
+/// and the password is checked against the keystore first, as for the recovery phrase.
+#[tauri::command]
+async fn validator_node_key(password: String, state: State<'_, AppState>) -> R<SecretString> {
+    let dir = state.data_dir.lock().unwrap().clone();
+    let raw = std::fs::read_to_string(keystore_path(&dir)).map_err(|_| "no wallet")?;
+    let ks: Keystore = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    unseal(&password, &ks).ok_or("wrong password")?;
+    let g = state.wallet.lock().unwrap();
+    let w = g.as_ref().ok_or("wallet is locked")?;
+    ok(SecretString(validator_env_line(&validator_signing_key(w))))
+}
+
+fn validator_env_line(sk: &ed25519_dalek::SigningKey) -> Zeroizing<String> {
+    use base64::Engine as _;
+    let file = Zeroizing::new(cometbft_key_file(sk));
+    Zeroizing::new(format!("VALIDATOR_KEY={}", base64::engine::general_purpose::STANDARD.encode(file.as_bytes())))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -5993,6 +6380,31 @@ mod validator_identity_tests {
         // VALIDATOR_SEED_HEX recipe rely on.
         let seed: [u8; 32] = priv_[..32].try_into().unwrap();
         assert_eq!(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes(), sk.verifying_key().to_bytes());
+    }
+
+    #[test]
+    fn the_identity_the_screen_loads_carries_no_private_key() {
+        use base64::Engine as _;
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let id = ValidatorIdentity {
+            pubkey_hex: hex::encode(sk.verifying_key().to_bytes()),
+            bonded: true,
+            stake: 1,
+            commission_pct: 0.0,
+            ever_bonded: true,
+            signed_this_epoch: 0,
+            epoch_progress: 0,
+            epoch_blocks: 0,
+            delegated: 0,
+            delegation_count: 0,
+        };
+        let json = serde_json::to_string(&id).unwrap();
+        let line = validator_env_line(&sk);
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let file = String::from_utf8(b64.decode(line.strip_prefix("VALIDATOR_KEY=").unwrap()).unwrap()).unwrap();
+        let j: serde_json::Value = serde_json::from_str(&file).unwrap();
+        let priv_b64 = j["priv_key"]["value"].as_str().unwrap();
+        assert!(!json.contains("VALIDATOR_KEY") && !json.contains("env_line") && !json.contains(priv_b64), "{json}");
     }
 
     #[test]
@@ -6614,27 +7026,78 @@ async fn get_claimable(state: State<'_, AppState>) -> R<RewardClaimable> {
 struct ClaimResult {
     claimed: u64, // base units moved from the reward ledger into coins
     coins: u32,   // number of spendable coinbase coins created
+    /// Set when a key was left unclaimed on purpose (see `claim_collision`). Empty otherwise.
+    warning: String,
 }
 
-/// Claim every reward key that has reached 1 ZCRYPT: broadcast a `0x58` CLAIM tx (which
-/// mints coinbase coins bound to our shield key), then reconstruct those coins locally
-/// so they become spendable. Keys still under the floor are left on the ledger. Trustless —
-/// the node only mints against the real, consensus-agreed reward balance.
-#[tauri::command]
-async fn claim_rewards(state: State<'_, AppState>) -> R<ClaimResult> {
-    let url = node_url(&state)?;
-    let mut claimed_total = 0u64;
-    let mut coins_total = 0u32;
-    let mut accruing = 0u64;
-    for (rk, pk_h) in reward_pk_hexes(&state)? {
+/// The reason a claim of `amount` at coin index `start` must NOT be sent, if there is one.
+///
+/// The node mints a claim as `claim_chunks(amount, start == 0)` coins whose commitments
+/// anyone can compute from the reward key, the value and the index. It debits the reward
+/// balance first and then appends the coins; if one of those commitments is already a
+/// leaf the append fails and the debited balance is gone. On a key's first claim of 2
+/// ZCRYPT or more the first coin is always the 1 ZCRYPT gas coin, so one coin sent to that
+/// commitment ahead of time makes the first claim destroy the whole balance, whatever its
+/// size. This is a consensus fault the wallet cannot repair; what it can do is look at the
+/// tree it has already downloaded and refuse to send a claim that would hit a leaf.
+fn claim_collision(pk: &zcrypt_shield::PubKey, amount: u64, start: u64, leaves: &[zcrypt_shield::Commitment]) -> Option<String> {
+    let hit = (start..)
+        .zip(keys::claim_chunks(amount, start == 0))
+        .any(|(index, chunk)| chain::find_index(leaves, &keys::reward_commitment(pk, chunk, index)).is_some());
+    hit.then(|| {
+        format!(
+            "Claim NOT sent: a coin this claim would create is already on the chain, so claiming now would destroy \
+             the {:.6} ZCRYPT waiting on this reward key instead of paying it out. The balance is still on the \
+             ledger. Do not claim it until the wallet says it is safe; report this to the project.",
+            amount as f64 / 1e6
+        )
+    })
+}
+
+/// What one pass over the reward keys did.
+#[derive(Default)]
+struct ClaimPass {
+    claimed: u64,
+    coins: u32,
+    /// Balance on keys still under the 1 ZCRYPT floor.
+    accruing: u64,
+    /// One message per key that was left alone because claiming it would lose the balance.
+    refused: Vec<String>,
+}
+
+/// Claim reward keys: broadcast a `0x58` CLAIM tx per key (which mints coinbase coins
+/// bound to our shield key), then reconstruct those coins locally so they become
+/// spendable. `first_only` is the automatic pass: only keys that have never been claimed
+/// (coin index 0), and it never waits.
+fn claim_reward_keys(state: &State<AppState>, first_only: bool) -> Result<ClaimPass, String> {
+    let url = node_url(state)?;
+    let keys_to_try: Vec<(RewardKey, zcrypt_shield::PubKey)> = {
+        let g = state.wallet.lock().unwrap();
+        let w = g.as_ref().ok_or("wallet locked")?;
+        let list = if first_only { w.first_claim_candidates() } else { w.reward_keys() };
+        list.into_iter().map(|k| (k, w.reward_account(k).pubkey())).collect()
+    };
+    let mut pass = ClaimPass::default();
+    for (rk, pk) in keys_to_try {
+        let pk_h = pk_hex(&pk);
+        if first_only && chain::staking_u64(&url, &format!("/staking/claim_index/{pk_h}"))? != 0 {
+            continue; // claimed before (by another device, or the scan has not reached it)
+        }
         let claimable = chain::staking_u64(&url, &format!("/staking/claimable/{pk_h}")).unwrap_or(0);
         // Consensus rejects the whole tx when this key is under 1 ZCRYPT. Skip it and keep
         // going: another key may already be withdrawable, and this balance keeps accruing.
         if claimable < zcrypt_core::emission::MIN_CLAIM {
-            accruing = accruing.saturating_add(claimable);
+            pass.accruing = pass.accruing.saturating_add(claimable);
             continue;
         }
-        let start = chain::staking_u64(&url, &format!("/staking/claim_index/{pk_h}"))?;
+        // The automatic pass read the index above: 0. The tx names it, so a claim that
+        // landed in between makes this one stale and the node refuses it.
+        let start = if first_only { 0 } else { chain::staking_u64(&url, &format!("/staking/claim_index/{pk_h}"))? };
+        // Never send a claim whose coins are already leaves: it would burn the balance.
+        if let Some(why) = claim_collision(&pk, claimable, start, &chain::fetch_leaves(&url)?) {
+            pass.refused.push(why);
+            continue;
+        }
         // CLAIM tx: 0x58 ‖ pk(64) ‖ amount(8 LE) ‖ claim_index(8 LE). Consensus requires the
         // FULL balance; the index is the nonce that keeps two equal claims distinct.
         let claim_tx = |amount: u64| {
@@ -6653,12 +7116,18 @@ async fn claim_rewards(state: State<'_, AppState>) -> R<ClaimResult> {
             if !e.contains("already exists in cache") {
                 return Err(e);
             }
+            if first_only {
+                continue; // the next sync tries again
+            }
             let mut sent = false;
             for _ in 0..18 {
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 let now = chain::staking_u64(&url, &format!("/staking/claimable/{pk_h}")).unwrap_or(claimable);
                 if now != claimable && now > 0 {
                     claimable = now;
+                    if let Some(why) = claim_collision(&pk, claimable, start, &chain::fetch_leaves(&url)?) {
+                        return Err(why);
+                    }
                     chain::broadcast(&url, &claim_tx(claimable))?;
                     sent = true;
                     break;
@@ -6677,7 +7146,7 @@ async fn claim_rewards(state: State<'_, AppState>) -> R<ClaimResult> {
         // keeps our reconstruction identical to the node's.
         let first_claim = start == 0;
         let leaves = chain::fetch_leaves(&url)?;
-        let n = with_wallet(&state, |w| {
+        let n = with_wallet(state, |w| {
             let acct = w.reward_account(rk);
             let mut n = 0u32;
             for (index, chunk) in (start..).zip(zcrypt_core::keys::claim_chunks(claimable, first_claim)) {
@@ -6694,19 +7163,174 @@ async fn claim_rewards(state: State<'_, AppState>) -> R<ClaimResult> {
             }
             Ok(n)
         })?;
-        claimed_total = claimed_total.saturating_add(claimable);
-        coins_total += n;
+        pass.claimed = pass.claimed.saturating_add(claimable);
+        pass.coins += n;
     }
-    if claimed_total == 0 {
-        if accruing > 0 {
+    Ok(pass)
+}
+
+/// Claim every reward key that has reached 1 ZCRYPT. Keys still under the floor are left
+/// on the ledger, and so is a key whose claim would lose its balance (`claim_collision`).
+/// Trustless: the node only mints against the real, consensus-agreed reward balance.
+#[tauri::command]
+async fn claim_rewards(state: State<'_, AppState>) -> R<ClaimResult> {
+    let pass = claim_reward_keys(&state, false)?;
+    if pass.claimed == 0 {
+        if let Some(why) = pass.refused.first() {
+            return Err(why.clone());
+        }
+        if pass.accruing > 0 {
             return Err(format!(
                 "{:.6} ZCRYPT is still accruing. Each reward key is claimed on its own, and a key can be withdrawn once it reaches 1 ZCRYPT.",
-                accruing as f64 / 1e6
+                pass.accruing as f64 / 1e6
             ));
         }
         return Err("no staking rewards to claim on any of this wallet's reward keys".into());
     }
-    ok(ClaimResult { claimed: claimed_total, coins: coins_total })
+    ok(ClaimResult { claimed: pass.claimed, coins: pass.coins, warning: pass.refused.first().cloned().unwrap_or_default() })
+}
+
+/// The status line of the automatic first claim.
+#[derive(Clone, Serialize)]
+struct RewardNotice {
+    text: String,
+    /// A claim was held back to protect the balance (shown as a warning, kept on screen).
+    warn: bool,
+    #[serde(skip)]
+    at: Option<std::time::Instant>,
+}
+
+/// How long "claimed automatically" stays on screen.
+const REWARD_NOTICE_SECS: u64 = 600;
+/// The automatic pass asks the node about unclaimed reward keys at most this often.
+const AUTO_CLAIM_EVERY_SECS: u64 = 300;
+static AUTO_CLAIM_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// After a sync: make the FIRST claim on any reward key that has reached 1 ZCRYPT and
+/// has never been claimed (setting `auto_first_claim`, default on).
+///
+/// Why first claims, and why at once. A key's first claim is the one a third party can
+/// turn into a total loss for the price of 1 ZCRYPT (see `claim_collision`), and only
+/// while the claim would be 2 ZCRYPT or more: below that the claim is a single coin of
+/// the exact balance, with no fixed-size gas coin to aim at. A claim must take the whole
+/// balance, so the wallet cannot choose a smaller amount; it can only choose when. Taking
+/// the first claim as soon as the balance reaches the 1 ZCRYPT floor makes it, for
+/// rewards that arrive gradually, a claim between 1 and 2 ZCRYPT; and whatever the
+/// amount, it moves the key off coin index 0 so later claims have no fixed gas coin.
+///
+/// What it costs: the node is asked about each not-yet-claimed reward key at sync time
+/// (the query carries the reward key, as "Check rewards" does), at most once every five
+/// minutes, and never about the main account's key unless a legacy bond used it.
+fn auto_first_claim(state: &State<AppState>) {
+    // The live test claims by hand and counts the coins.
+    if cfg!(test) {
+        return;
+    }
+    let dir = state.data_dir.lock().unwrap().clone();
+    if !load_settings(&dir).auto_first_claim {
+        return;
+    }
+    let has_candidates = state.wallet.lock().unwrap().as_ref().is_some_and(|w| !w.first_claim_candidates().is_empty());
+    if !has_candidates {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let last = AUTO_CLAIM_AT.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < AUTO_CLAIM_EVERY_SECS {
+        return;
+    }
+    AUTO_CLAIM_AT.store(now, std::sync::atomic::Ordering::Relaxed);
+    let notice = match claim_reward_keys(state, true) {
+        Ok(pass) => auto_claim_notice(&pass),
+        Err(e) => {
+            eprintln!("[rewards] automatic first claim skipped: {e}");
+            return;
+        }
+    };
+    let mut slot = state.reward_notice.lock().unwrap();
+    match notice {
+        Some(n) => *slot = Some(n),
+        // Nothing to say this time: a warning whose cause is gone is taken down.
+        None => {
+            if slot.as_ref().is_some_and(|n| n.warn) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// The status line for one automatic pass, if it did or refused anything.
+fn auto_claim_notice(pass: &ClaimPass) -> Option<RewardNotice> {
+    let at = Some(std::time::Instant::now());
+    if let Some(why) = pass.refused.first() {
+        return Some(RewardNotice { text: why.clone(), warn: true, at });
+    }
+    (pass.claimed > 0).then(|| RewardNotice {
+        text: format!(
+            "Claimed {:.6} ZCRYPT of staking rewards automatically (first claim on a new reward key).",
+            pass.claimed as f64 / 1e6
+        ),
+        warn: false,
+        at,
+    })
+}
+
+#[cfg(test)]
+mod first_claim_tests {
+    use super::*;
+    use zcrypt_core::keys::{claim_chunks, reward_commitment, CLAIM_GAS_COIN};
+
+    fn pk() -> zcrypt_shield::PubKey {
+        Account::from_seed([9u8; 32]).pubkey()
+    }
+
+    #[test]
+    fn a_first_claim_under_two_zcrypt_has_no_fixed_gas_coin() {
+        // The reason the automatic claim goes as soon as the 1 ZCRYPT floor is reached.
+        assert_eq!(claim_chunks(CLAIM_GAS_COIN, true), vec![CLAIM_GAS_COIN]);
+        assert_eq!(claim_chunks(2 * CLAIM_GAS_COIN - 1, true), vec![2 * CLAIM_GAS_COIN - 1]);
+        // From 2 ZCRYPT up, the first coin is always the same publicly computable one.
+        assert_eq!(claim_chunks(2 * CLAIM_GAS_COIN, true)[0], CLAIM_GAS_COIN);
+        assert_eq!(claim_chunks(5_000 * CLAIM_GAS_COIN, true)[0], CLAIM_GAS_COIN);
+        // A key that has claimed before never gets it again.
+        assert_eq!(claim_chunks(5_000 * CLAIM_GAS_COIN, false), vec![5_000 * CLAIM_GAS_COIN]);
+    }
+
+    #[test]
+    fn a_claim_that_would_hit_an_existing_leaf_is_refused() {
+        let pk = pk();
+        let other = [[1u64; 8], [2u64; 8]];
+        let balance = 37 * CLAIM_GAS_COIN + 123;
+        assert_eq!(claim_collision(&pk, balance, 0, &other), None);
+        // Someone sent a 1 ZCRYPT coin to the first claim's gas-coin commitment.
+        let mut planted = other.to_vec();
+        planted.push(reward_commitment(&pk, CLAIM_GAS_COIN, 0));
+        let why = claim_collision(&pk, balance, 0, &planted).expect("refused");
+        assert!(why.starts_with("Claim NOT sent") && why.contains("37.000123"), "{why}");
+        // Any first claim of 2 ZCRYPT or more hits it, whatever the balance grows to.
+        assert!(claim_collision(&pk, 2 * CLAIM_GAS_COIN, 0, &planted).is_some());
+        assert!(claim_collision(&pk, 9_999 * CLAIM_GAS_COIN, 0, &planted).is_some());
+        // A first claim under 2 ZCRYPT is a different coin and passes, unless the balance
+        // is exactly the planted value.
+        assert_eq!(claim_collision(&pk, CLAIM_GAS_COIN + 5, 0, &planted), None);
+        assert!(claim_collision(&pk, CLAIM_GAS_COIN, 0, &planted).is_some());
+        // The same check covers the second coin of a first claim and later claims.
+        let rest = vec![reward_commitment(&pk, balance - CLAIM_GAS_COIN, 1)];
+        assert!(claim_collision(&pk, balance, 0, &rest).is_some());
+        let later = vec![reward_commitment(&pk, balance, 4)];
+        assert!(claim_collision(&pk, balance, 4, &later).is_some());
+        assert_eq!(claim_collision(&pk, balance, 5, &later), None);
+        assert_eq!(claim_collision(&pk, balance + 1, 4, &later), None);
+    }
+
+    #[test]
+    fn the_status_line_reports_a_claim_and_puts_a_refusal_first() {
+        assert!(auto_claim_notice(&ClaimPass::default()).is_none());
+        let done = auto_claim_notice(&ClaimPass { claimed: 1_250_000, coins: 1, ..Default::default() }).unwrap();
+        assert!(!done.warn && done.text.contains("1.250000"), "{}", done.text);
+        let held = auto_claim_notice(&ClaimPass { claimed: 1_250_000, coins: 1, refused: vec!["Claim NOT sent: x".into()], ..Default::default() }).unwrap();
+        assert!(held.warn && held.text.starts_with("Claim NOT sent"));
+    }
 }
 
 /// A claimable bridge-fee balance in one bridged asset (real, asset-denominated yield a
@@ -8902,7 +9526,7 @@ fn parse_hex32(h: &str) -> Option<[u8; 32]> {
 fn trusted_reserve_pk(zc: &Zcrypt, asset: u64) -> Result<Option<[u8; 33]>, String> {
     match bswap::chain_reserve_pk(zc, asset)? {
         Some(pk) => {
-            chain::check_reserve_pk(asset, &pk)?;
+            chain::check_reserve_pk(&pk)?;
             Ok(Some(pk))
         }
         None => Ok(None),
@@ -8911,10 +9535,9 @@ fn trusted_reserve_pk(zc: &Zcrypt, asset: u64) -> Result<Option<[u8; 33]>, Strin
 
 /// Accept a rotated zBTC reserve key after the user confirmed it out of band.
 #[tauri::command]
-async fn bridge_accept_reserve_key(pk_hex: String, state: State<'_, AppState>) -> R<bool> {
-    let zc = zc_client(&state)?;
-    let asset = zbtc_asset(&zc)?;
-    chain::accept_reserve_pk(asset, &pk_hex)?;
+async fn bridge_accept_reserve_key(pk_hex: String) -> R<bool> {
+    // The slot is the pinned chain plus the ticker, so nothing is asked of the node here.
+    chain::accept_reserve_pk(&pk_hex)?;
     ok(true)
 }
 
@@ -9230,6 +9853,8 @@ struct WalletHealth {
     pending_secrets: usize,
     pending_deposits: usize,
     pending_redeems: usize,
+    /// The automatic first reward claim: what it did, or why it held a claim back.
+    reward_notice: Option<RewardNotice>,
 }
 
 /// Persistent-banner state for the UI: a failed save and anything the user still has to act
@@ -9241,11 +9866,21 @@ async fn wallet_health(state: State<'_, AppState>) -> R<WalletHealth> {
         .as_ref()
         .map(|w| (w.pending_secrets.len(), w.pending_deposits.len(), w.pending_redeems.len()))
         .unwrap_or((0, 0, 0));
+    let reward_notice = {
+        let mut slot = state.reward_notice.lock().unwrap();
+        // "Claimed" goes away by itself; a held-back claim stays until its cause is gone.
+        let stale = slot.as_ref().is_some_and(|n| !n.warn && n.at.is_some_and(|t| t.elapsed().as_secs() >= REWARD_NOTICE_SECS));
+        if stale || g.is_none() {
+            *slot = None;
+        }
+        slot.clone()
+    };
     ok(WalletHealth {
         save_error: state.last_save_error.lock().unwrap().clone(),
         pending_secrets: ps,
         pending_deposits: pd,
         pending_redeems: pr,
+        reward_notice,
     })
 }
 
@@ -10686,7 +11321,12 @@ async fn share_file(filename: String, content: String, webview: tauri::Webview) 
         if safe.is_empty() || content.len() > 256 * 1024 {
             return Err("nothing to share".into());
         }
-        let path = std::env::temp_dir().join(safe);
+        // A folder of its own, emptied before each share and at launch; the file itself is
+        // removed when the sheet closes (see `ios_share::present`).
+        let dir = share_tmp_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("share: {e}"))?;
+        let path = dir.join(safe);
         std::fs::write(&path, content.as_bytes()).map_err(|e| format!("share: {e}"))?;
         let p = path.to_string_lossy().to_string();
         webview
@@ -10717,6 +11357,12 @@ async fn share_file(filename: String, content: String, webview: tauri::Webview) 
         let _ = (filename, content, webview);
         Err("the share sheet is only available on a phone".into())
     }
+}
+
+/// Where the iOS share sheet's file is written: `<tmp>/share`.
+#[cfg(target_os = "ios")]
+fn share_tmp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("share")
 }
 
 /// Android counterparts of `ios_share`: the system share sheet (ACTION_SEND through the
@@ -10761,6 +11407,10 @@ mod android_share {
         let cache = env.call_method(activity, "getCacheDir", "()Ljava/io/File;", &[]).map_err(je)?.l().map_err(je)?;
         let cache = env.call_method(&cache, "getAbsolutePath", "()Ljava/lang/String;", &[]).map_err(je)?.l().map_err(je)?;
         let dir = std::path::Path::new(&string_of(env, cache)?).join("share");
+        // The file is a payment in the clear. Android gives no signal when the receiving
+        // app has read it, so it cannot be removed right after the sheet opens; the one
+        // from the share before is removed here, and the folder is emptied at launch.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| format!("share: {e}"))?;
         let path = dir.join(filename);
         std::fs::write(&path, content).map_err(|e| format!("share: {e}"))?;
@@ -10977,7 +11627,10 @@ mod ios_share {
         }
 
         // When the sheet goes away, so does our window, and touches reach the web view again.
+        // The shared file goes too: the sheet is done with it, sent or cancelled.
+        let shared = path.to_string();
         let done = block2::RcBlock::new(move |_t: *mut UIActivityType, _ok: Bool, _r: *mut NSArray, _e: *mut NSError| {
+            let _ = std::fs::remove_file(&shared);
             WINDOW.with(|w| {
                 if let Some(w) = w.borrow_mut().take() {
                     w.setHidden(true);
@@ -11169,6 +11822,21 @@ async fn take_opened_files(state: State<'_, AppState>) -> R<Vec<String>> {
     ok(v)
 }
 
+/// Every command passes through here before it runs. On a phone a payment command is
+/// let through only with a fresh confirmation (`session::admit`); the check is made here,
+/// for the whole list in one place, so no payment command can be registered without it.
+fn gated<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if let Err(e) = session::admit(invoke.message.command(), cfg!(mobile), &session::CONFIRMED, std::time::Instant::now()) {
+            invoke.resolver.reject(e);
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -11201,12 +11869,30 @@ pub fn run() {
                     let _ = std::fs::write(p, &line);
                 }
             });
+            // A payment file left from a share in an earlier run is removed.
+            #[cfg(target_os = "ios")]
+            let _ = std::fs::remove_dir_all(share_tmp_dir());
+            #[cfg(target_os = "android")]
+            if let Ok(cache) = app.path().app_cache_dir() {
+                let _ = std::fs::remove_dir_all(cache.join("share"));
+            }
             let _ = privfs::ensure_private_dir(&dir);
             let dir_str = dir.to_string_lossy().to_string();
             *app.state::<AppState>().data_dir.lock().unwrap() = dir_str.clone();
             // FIX 2: point chain-id pinning at the same data dir (chain_id.txt lives next
             // to keystore.json) so every future signature is bound to the pinned chain.
-            chain::set_pin_dir(dir_str);
+            chain::set_pin_dir(dir_str.clone());
+            // Transport and auto-lock preferences apply from the first moment.
+            let _ = load_settings(&dir_str);
+            // Auto-lock: a watcher of its own, so it does not wait behind a settle tick.
+            let watch = app.handle().clone();
+            std::thread::Builder::new()
+                .name("auto-lock".into())
+                .spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(session::TICK_S));
+                    auto_lock_tick(&watch);
+                })
+                .expect("spawn auto-lock watcher");
             // H9: a background worker settles swaps and resumes redeems / deposits while the
             // wallet is unlocked, whatever tab is open (or none).
             let handle = app.handle().clone();
@@ -11224,7 +11910,9 @@ pub fn run() {
                 .expect("spawn bridge worker");
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(gated(tauri::generate_handler![
+            note_activity,
+            app_visibility,
             rescan_from_genesis,
             sync_from_cursor,
         unbacked_coins,
@@ -11269,6 +11957,7 @@ pub fn run() {
             bond_request,
             bond_validator_signed,
             validator_identity,
+            validator_node_key,
             bond_validator,
             unbond_validator,
             list_validators,
@@ -11302,6 +11991,11 @@ pub fn run() {
             list_pending_swaps,
             list_pending_redeems,
             bridge_retry_redeem_claim,
+            usdt::usdt_info,
+            usdt::usdt_deposit_address,
+            usdt::usdt_redeem,
+            usdt::usdt_redeems,
+            usdt::usdt_redeem_progress,
             btc_wallet_info,
             btc_deposit_address,
             estimate_btc_send,
@@ -11328,7 +12022,7 @@ pub fn run() {
             mobile_auth::mobile_adopt,
             mobile_auth::mobile_reveal_phrase,
             mobile_auth::mobile_reveal_stealth,
-        ])
+        ]))
         .on_window_event(|_window, _event| {
             // iOS: the view reaches its final size during the view-controller transition;
             // WebKit's layout viewport does not follow on its own (see `mobile_relayout`).

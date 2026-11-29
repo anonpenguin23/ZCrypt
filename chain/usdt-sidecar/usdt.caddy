@@ -1,0 +1,79 @@
+# The sidecar's front door: HTTPS, a request rate limit, and the signing endpoints closed to
+# everyone but the other sidecars. Imported by ./Caddyfile (a server with no front door of
+# its own) and by ../docker/Caddyfile (the foundation server, which already runs Caddy).
+#
+#   USDT_DOMAIN     the name wallets and the other sidecars use, e.g. usdt-a.example.org
+#   USDT_PEER_IPS   the other sidecars' IP addresses, space separated
+{$USDT_DOMAIN:usdt.localhost} {
+	header -Server
+
+	# Who a visitor is, for the rate limit. One IPv6 customer holds a whole /64 (2^64
+	# addresses), so an IPv6 visitor is counted by the first four groups of the address,
+	# not by the address. The rate_limit plugin has no setting for this; the key is built
+	# here. An address whose first four groups hold a run of zeros is printed shortened
+	# ("2001:db8::1") and does not match: it is then counted by the full address, as IPv4 is.
+	map {client_ip} {usdt_client} {
+		~^([0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}):[0-9a-fA-F:.]+$ "${1}::/64"
+		default {client_ip}
+	}
+
+	# The other sidecars ask for signatures all day: they are not rate limited.
+	rate_limit {
+		# A new deposit address costs the sidecar a watch for weeks: a few a minute is
+		# all one wallet ever needs.
+		zone usdt_register {
+			match {
+				method POST
+				path /register
+				not remote_ip {$USDT_PEER_IPS:127.0.0.1}
+			}
+			key {usdt_client}
+			events 6
+			window 1m
+		}
+		zone usdt_write {
+			match {
+				method POST
+				not remote_ip {$USDT_PEER_IPS:127.0.0.1}
+			}
+			key {usdt_client}
+			events 30
+			window 1m
+		}
+		zone usdt_read {
+			match {
+				not remote_ip {$USDT_PEER_IPS:127.0.0.1}
+			}
+			key {usdt_client}
+			events 300
+			window 1m
+		}
+	}
+
+	# Sidecar to sidecar. A sidecar checks every request against the chains itself, so this
+	# is not what keeps the bridge safe; it keeps strangers from making it do the work.
+	@peers {
+		path /sign/* /mint-key/* /peer/*
+		remote_ip {$USDT_PEER_IPS:127.0.0.1}
+	}
+	# What a wallet uses.
+	@public {
+		path /info /status /register /deposit /deposits/* /redeem /redeem/* /claim
+	}
+	handle @peers {
+		# A mint request carries the coin's opening proof, which can be a few megabytes.
+		request_body {
+			max_size 6MB
+		}
+		reverse_proxy {$USDT_UPSTREAM:zcrypt-usdt-sidecar:8790}
+	}
+	handle @public {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy {$USDT_UPSTREAM:zcrypt-usdt-sidecar:8790}
+	}
+	handle {
+		respond "not found" 404
+	}
+}

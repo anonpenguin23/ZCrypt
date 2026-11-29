@@ -535,6 +535,18 @@ pub fn build_gas_prefix(
     gas_coin: &Coin,
     payload: &[u8],
 ) -> Result<Vec<u8>, String> {
+    build_gas_prefix_change(zc, gas_owner, gas_coin, payload).map(|(prefix, _)| prefix)
+}
+
+/// [`build_gas_prefix`], also returning the change coin: what is left of `gas_coin` after the
+/// fee, spendable by `gas_owner` once the transaction is in a block. A daemon that pays gas
+/// for many transactions keeps spending that coin instead of rescanning for it.
+pub fn build_gas_prefix_change(
+    zc: &Zcrypt,
+    gas_owner: &Account,
+    gas_coin: &Coin,
+    payload: &[u8],
+) -> Result<(Vec<u8>, Coin), String> {
     let min_fee = zcrypt_core::emission::MIN_FEE;
     if gas_coin.value < min_fee {
         return Err("gas coin is below the minimum fee".to_string());
@@ -564,7 +576,7 @@ pub fn build_gas_prefix(
     }
     out.extend_from_slice(&(gas_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&gas_bytes);
-    Ok(out)
+    Ok((out, gas_owner.own_coin(chg_val, chg_blind)))
 }
 
 /// Transparent body of a REGISTER tx: the bytes that follow the gas prefix.
@@ -3013,6 +3025,24 @@ pub fn redeem_user_burn(
     zbtc_value: u64,
     btc_claim_pk: &PublicKey,
 ) -> Result<RedeemBurn, String> {
+    redeem_user_burn_for(zc, user, coins, gas_coin, asset, hashlock, zbtc_value, btc_claim_pk, ZC_REDEEM_TIMEOUT_BLOCKS)
+}
+
+/// [`redeem_user_burn`] with the burn escrow's lifetime given in ZCrypt blocks. Other
+/// bridges reuse the same keyed burn lock with their own timing: for zUSDT the key signs the
+/// Ethereum address to pay, and the escrow lives a day instead of the days a Bitcoin lock needs.
+#[allow(clippy::too_many_arguments)]
+pub fn redeem_user_burn_for(
+    zc: &Zcrypt,
+    user: &Account,
+    coins: &[Coin],
+    gas_coin: &Coin,
+    asset: u64,
+    hashlock: &[u8; 32],
+    zbtc_value: u64,
+    btc_claim_pk: &PublicKey,
+    timeout_blocks: u64,
+) -> Result<RedeemBurn, String> {
     if coins.is_empty() {
         return Err("no zBTC coins to redeem".to_string());
     }
@@ -3040,7 +3070,7 @@ pub fn redeem_user_burn(
     let (_refund_blind, refund_open) =
         zcrypt_core::htlc_shield::CoinOpening::create(&user.normal_address(), zbtc_value, asset)?;
     // The timeout is part of the bound envelope, so it must be fixed BEFORE proving.
-    let zc_timeout = zc.height()? as u64 + ZC_REDEEM_TIMEOUT_BLOCKS;
+    let zc_timeout = zc.height()? as u64 + timeout_blocks;
     let envelope = zcrypt_core::htlc_shield::lock_envelope(
         zcrypt_core::htlc_shield::ENV_BURN_LOCK_BTC,
         asset,

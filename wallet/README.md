@@ -88,8 +88,11 @@ wallet's cross-chain swap screens are not ported.
   sub-key (an HD index that is logged and recovered from the chain on restore). The reusable
   payment address is never published by those actions. Bridge deposits and redeems also use a
   fresh Bitcoin refund / payout key per operation.
-- Reward balances are looked up only when you press "Check rewards" (that sends the reward
-  keys, not the payment address, to the node).
+- Reward balances are looked up when you open Rewards (that sends the reward keys, not the
+  payment address, to the node). With "claim first rewards automatically" on (Settings,
+  default on), each sync also asks about reward keys that have never been claimed, at most
+  once every five minutes, and claims one as soon as it reaches 1 ZCRYPT. A wallet that
+  has never bonded or delegated asks nothing.
 - Bonding never handles the validator's consensus private key: the host signs, the wallet
   submits the signature.
 - A random 0.25 to 2.5 s delay precedes every broadcast (Settings toggle).
@@ -115,6 +118,22 @@ wallet's cross-chain swap screens are not ported.
 - An interrupted BTC to zBTC deposit is recorded (index, preimage, Bitcoin tip) before any BTC
   moves; "Diagnose and fix" on the Bridge tab finds the funding UTXO and finishes the shield.
 
+## Session
+
+The desktop wallet locks itself after 10 minutes without input (Settings, Session; 0 turns
+it off) and when the computer wakes from a longer sleep. The phone locks after 2 minutes in
+the background. The backend keeps the clock and does the locking; a send in progress
+finishes first, and pending swaps, deposits and redeems keep settling while locked.
+
+The validator's node setup line (`VALIDATOR_KEY=...`, the consensus signing key) is not
+loaded with the Rewards screen. It is shown or copied only after the wallet password, and
+hidden again after a minute.
+
+A release build that carries reserve key pins (`ZCRYPT_RESERVE_PK_PINS`) works only with
+the chains in that list: a node that reports another chain id is refused. A build without
+pins (development, the live tests) remembers the first zBTC reserve key it sees per chain
+in `reserve_keys.json`.
+
 ## Files on disk
 
 `~/.zcrypt` is created 0700; `keystore.json` (Argon2id + ChaCha20-Poly1305 sealed phrase),
@@ -134,14 +153,19 @@ keystore is unchanged (mnemonic sealed with Argon2id + ChaCha20-Poly1305); on a 
 password is a random device secret that is kept sealed under the PIN in `pin.json` and, when
 biometrics are on, in the iOS Keychain. The Face ID sheet is raised from Rust
 (`tauri-plugin-biometric`), so the webview never sees the secret. Five wrong PINs start a
-30 s lockout that doubles. Opening the app, and every payment, needs Face ID or the PIN.
+30 s lockout that doubles with every further miss, up to 24 hours; setting the phone's
+clock back does not shorten it. Opening the app, and every payment, needs Face ID or the
+PIN: the backend refuses a payment command that does not follow a check made in the last
+minute, and each check covers one payment.
 On iOS two Keychain items back this up. `pin.json` is encrypted a second time under a
 random key that stays on the device, so a copy of the file (a backup, a file dump) cannot
 be used to try all one million PINs. The Face ID copy of the secret is bound to the
 enrolled biometrics: the system asks for Face ID when the item is read and refuses
 otherwise, and enrolling a new face or finger voids it until the PIN switches it on again.
 A backup restored onto another phone therefore opens with the recovery phrase, not the
-PIN. Android does not have the second layer on `pin.json` yet.
+PIN. Android does not have the second layer on `pin.json` yet; there the app's files are
+kept out of Google backup and phone-to-phone transfer, and the window is closed to
+screenshots and the recents thumbnail.
 A wallet created with a password by an earlier build is adopted on first launch: the
 password is asked once and replaced by the PIN. Commands: `mobile_auth_status`,
 `mobile_create`, `mobile_adopt`, `mobile_unlock`, `mobile_confirm`, `mobile_set_biometric`,

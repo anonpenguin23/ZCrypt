@@ -169,6 +169,24 @@ impl CoinOpening {
         Self::prove(to, &to.pubkey(), value, asset_id, blind)
     }
 
+    /// `from_blind` with the note's randomness drawn from `note_seed`, so anyone who knows
+    /// the inputs can rebuild the exact note bytes (`seeded_note`). For coins whose value
+    /// and blind are public, where co-signers must check the note is the recipient's.
+    pub fn from_blind_seeded(
+        to: &crate::keys::Address,
+        value: u64,
+        asset_id: u64,
+        blind: zcrypt_shield::Blind,
+        note_seed: &[u8; 32],
+    ) -> Result<Self, String> {
+        Self::prove_with_note(&to.pubkey(), value, asset_id, blind, Self::seeded_note(to, value, asset_id, blind, note_seed))
+    }
+
+    /// The note bytes `from_blind_seeded` produces.
+    pub fn seeded_note(to: &crate::keys::Address, value: u64, asset_id: u64, blind: zcrypt_shield::Blind, note_seed: &[u8; 32]) -> Vec<u8> {
+        crate::kem::ciphertext_to_bytes(&crate::keys::encrypt_note_asset_seeded(to, value, blind, asset_id, note_seed))
+    }
+
     /// Prove `commitment = commit_asset(value, blind, pk, asset)` and encrypt the
     /// note to `to`. Production callers pass the beneficiary's own address, so
     /// `to.pubkey() == pk` and the person who can decrypt can spend.
@@ -185,19 +203,32 @@ impl CoinOpening {
         if asset_id >= zcrypt_shield::FIELD_ORDER {
             return Err("opening asset is not a canonical field element".into());
         }
-        let commitment = zcrypt_shield::commit_asset(value, &blind, pk, asset_id);
         let enc_note = crate::kem::ciphertext_to_bytes(&crate::keys::encrypt_note_asset(
             to, value, blind, asset_id,
         ));
+        Self::prove_with_note(pk, value, asset_id, blind, enc_note).map(|o| (blind, o))
+    }
+
+    fn prove_with_note(
+        pk: &PubKey,
+        value: u64,
+        asset_id: u64,
+        blind: zcrypt_shield::Blind,
+        enc_note: Vec<u8>,
+    ) -> Result<Self, String> {
+        if value == 0 || value > zcrypt_shield::MAX_COIN_VALUE {
+            return Err("opening value is outside the coin range".into());
+        }
+        if asset_id >= zcrypt_shield::FIELD_ORDER {
+            return Err("opening asset is not a canonical field element".into());
+        }
+        let commitment = zcrypt_shield::commit_asset(value, &blind, pk, asset_id);
         let digest = crate::shield_tx::enc_notes_digest(std::slice::from_ref(&enc_note));
         let proof = zcrypt_shield::opening::prove_opening(
             &commitment, pk, value, asset_id, &blind, &digest,
         )
         .ok_or_else(|| "could not prove the settlement opening".to_string())?;
-        Ok((
-            blind,
-            Self { coin: HiddenCoin { commitment, enc_note }, proof },
-        ))
+        Ok(Self { coin: HiddenCoin { commitment, enc_note }, proof })
     }
 
     /// Check the note shape and that `proof` opens `coin` to `(pk, value, asset)`.

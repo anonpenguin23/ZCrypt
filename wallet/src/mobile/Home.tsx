@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, copySensitive, fmtAsset, HeldAsset, isWhitelisted, unbackedNote, whitelistName } from "../lib/api";
+import { call, copySensitive, fmtAsset, HeldAsset, isWhitelisted, type RewardNotice, unbackedNote, whitelistName } from "../lib/api";
 import { Icon, Sheet, Btn, shareFile, short } from "./ui";
 import { saveFile } from "../lib/api";
 import SettingsSheet from "./SettingsSheet";
@@ -33,6 +33,8 @@ export default function Home({ refreshTick, onSend, onReceive }: { refreshTick: 
   const [spinning, setSpinning] = useState(false);
   // The last scan did not reach the tip: the balance below may be out of date.
   const [syncErr, setSyncErr] = useState("");
+  // The automatic first reward claim: what it did, or why it held a claim back.
+  const [rewardNote, setRewardNote] = useState<RewardNotice | null>(null);
   const [settings, setSettings] = useState(false);
   const [openSecret, setOpenSecret] = useState<PendingSecret | null>(null);
   // Pull to refresh: how far the finger has dragged down from the top of the screen.
@@ -50,6 +52,9 @@ export default function Home({ refreshTick, onSend, onReceive }: { refreshTick: 
     setCoins(b.coin_count);
     if (b.scan_height !== undefined) setCursor(b.scan_height);
     setSecrets(s);
+    call<{ reward_notice?: RewardNotice | null }>("wallet_health")
+      .then((h) => setRewardNote(h.reward_notice ?? null))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -197,6 +202,13 @@ export default function Home({ refreshTick, onSend, onReceive }: { refreshTick: 
             <div style={{ fontSize: 13, opacity: 0.85 }}>The wallet could not read the chain to the end, so this balance may be out of date. Nothing is lost.</div>
           </div>
           <button className="m-tag" disabled={spinning} onClick={refresh}>{spinning ? "Syncing…" : "Retry"}</button>
+        </div>
+      )}
+
+      {rewardNote && (
+        <div className={rewardNote.warn ? "m-banner warn" : "m-banner ok"} style={{ alignItems: "center" }}>
+          <Icon name="shield" size={20} />
+          <div style={{ flex: 1, fontSize: 13 }}>{rewardNote.text}</div>
         </div>
       )}
 
