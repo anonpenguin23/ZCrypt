@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { call, copySensitive, fmtAsset, HeldAsset, saveFile, toBaseAsset } from "../lib/api";
+import { call, copySensitive, fmtAsset, HeldAsset, needsConfirm, saveFile, toBaseAsset } from "../lib/api";
 import { Btn, dismissKeyboard, Field, Icon, Segmented, Sheet, shareFile, short } from "./ui";
 import ScanOverlay, { addressFromQr } from "./ScanOverlay";
 import Success from "./Success";
@@ -119,15 +119,26 @@ export default function SendScreen({ active, onSent }: { active: boolean; onSent
       const have = fresh.find((a) => a.asset_id === asset.asset_id)?.balance ?? 0;
       if (base > have) throw new Error(`Your ${asset.ticker} balance changed: part of it was spent from another device. Nothing was sent.`);
       setStage({ step: 2, pretty, bearer });
-      if (mode === "bearer") {
-        const file = await call<string>("create_bearer", { amount: base, assetId: asset.asset_id });
-        setResult({ kind: "bearer", pretty, file });
-      } else if (kind === "stealth") {
-        const r = await call<{ file: string }>("send_stealth", { recipient: to.trim(), amount: base, assetId: asset.asset_id });
-        setResult({ kind: "stealth", pretty, file: r.file });
-      } else {
-        await call("send_onchain", { recipient: to.trim(), amount: base, assetId: asset.asset_id });
-        setResult({ kind: "onchain", pretty });
+      const pay = async () => {
+        if (mode === "bearer") {
+          const file = await call<string>("create_bearer", { amount: base, assetId: asset.asset_id });
+          setResult({ kind: "bearer", pretty, file });
+        } else if (kind === "stealth") {
+          const r = await call<{ file: string }>("send_stealth", { recipient: to.trim(), amount: base, assetId: asset.asset_id });
+          setResult({ kind: "stealth", pretty, file: r.file });
+        } else {
+          await call("send_onchain", { recipient: to.trim(), amount: base, assetId: asset.asset_id });
+          setResult({ kind: "onchain", pretty });
+        }
+      };
+      try {
+        await pay();
+      } catch (e) {
+        // The backend lets a payment through only on a confirmation made in the last
+        // minute. If bringing the wallet up to date took longer, ask once more.
+        if (!needsConfirm(e)) throw e;
+        if (!(await confirm(`Send ${pretty}`))) return;
+        await pay();
       }
       setReview(false);
       setAmount("");

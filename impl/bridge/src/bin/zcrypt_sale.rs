@@ -18,13 +18,23 @@
 //!                        the price changes without a restart (overrides SALE_PRICE_SATS)
 //!   SALE_MIN_SATS        smallest order              (default 20000 = 0.0002 BTC)
 //!   SALE_MAX_SATS        largest order               (default 100000000 = 1 BTC)
-//!   SALE_MIN_CONF        confirmations before paying (default 1; 0 pays on first sight)
+//!   SALE_MIN_CONF        confirmations before paying (default 1; the floor for every order.
+//!                        0, pay on first sight, is honoured on regtest only)
+//!   SALE_CONF3_SATS      a payment of at least this many sats needs 3 confirmations
+//!                        (default 1000000 = 0.01 BTC; 0 switches the tier off)
+//!   SALE_CONF6_SATS      a payment of at least this many sats needs 6 confirmations
+//!                        (default 10000000 = 0.1 BTC; 0 switches the tier off)
+//!                        On regtest both tiers are off: SALE_MIN_CONF alone decides.
 //!   SALE_TTL_SECS        how long an unpaid order stays open (default 86400)
 //!   SALE_LISTEN          bind address                (default 0.0.0.0:8787)
 //!   SALE_STATE           state file                  (default ./zcrypt-sale-state.json)
 //!   SALE_POLL_SECS       seconds between passes      (default 20)
 //!   ZC_URL               ZCrypt CometBFT RPC         (default http://localhost:36657)
 //!   ESPLORA_URL          Esplora REST base           (default https://blockstream.info/api)
+//!   ESPLORA_URL_2        optional second, independent Esplora (default empty = one source).
+//!                        When set, a payment counts only while BOTH report the same
+//!                        confirmed outputs at the address, at the lower confirmation count;
+//!                        while they disagree nothing is paid. Must be on the same network.
 //!   SALE_BTC_USD_URL     JSON price feed with a "USD" field, polled every 5 minutes so the
 //!                        quote carries an implied dollar price
 //!                        (default https://mempool.space/api/v1/prices; empty disables)
@@ -53,7 +63,7 @@ use bitcoin::Network;
 use serde::{Deserialize, Serialize};
 use zcrypt_bridge::esplora::Esplora;
 use zcrypt_bridge::hdwallet::HdWallet;
-use zcrypt_bridge::sale::{self, Order, OrderStatus, Quote};
+use zcrypt_bridge::sale::{self, ConfPolicy, Order, OrderStatus, PayoutAttempt, PendingPayout, PendingStep, Quote, SeenUtxo, Settlement};
 use zcrypt_bridge::swap;
 use zcrypt_bridge::zcrypt::Zcrypt;
 use zcrypt_core::emission::MIN_FEE;
@@ -78,11 +88,19 @@ struct CoinRec {
     spend_secret: SpendSecret,
     asset_id: u64,
     spent: bool,
+    /// The change coin of a payout attempt that is not resolved yet: it exists only once
+    /// that attempt is in a block, so it is not spendable (and not stock) until then.
+    #[serde(default)]
+    held: bool,
+    /// Not in the commitment tree: a note that named a coin its transaction never created,
+    /// or the change of an attempt that never landed. Kept for the record, never spent.
+    #[serde(default)]
+    dropped: bool,
 }
 
 impl CoinRec {
     fn from_coin(c: &Coin) -> Self {
-        CoinRec { value: c.value, blind: c.blind, spend_secret: c.spend_secret, asset_id: c.asset_id, spent: false }
+        CoinRec { value: c.value, blind: c.blind, spend_secret: c.spend_secret, asset_id: c.asset_id, spent: false, held: false, dropped: false }
     }
     fn coin(&self) -> Coin {
         Coin { value: self.value, blind: self.blind, spend_secret: self.spend_secret, asset_id: self.asset_id }
@@ -106,6 +124,8 @@ struct Desk {
     state: State,
     /// Dollars per bitcoin from the feed, and when it was fetched (unix secs).
     btc_usd: (f64, u64),
+    /// Whether the recorded coins were checked against the commitment tree this run.
+    leaves_checked: bool,
 }
 
 struct Config {
@@ -115,7 +135,7 @@ struct Config {
     price_file: Option<PathBuf>,
     min_sats: u64,
     max_sats: u64,
-    min_conf: u32,
+    conf: ConfPolicy,
     ttl_secs: u64,
     state_path: PathBuf,
     network: Network,
@@ -135,8 +155,17 @@ impl Desk {
         self.cfg.price_sats
     }
 
+    /// `(value, unavailable)` per coin. A coin is unavailable when it is spent, held,
+    /// dropped, not ZCRYPT, or an input of some order's pending payout.
     fn coin_table(&self) -> Vec<(u64, bool)> {
-        self.state.coins.iter().map(|c| (c.value, c.spent || c.asset_id != zcrypt_shield::ASSET_ZCRYPT)).collect()
+        let reserved: HashSet<usize> =
+            self.state.orders.iter().filter_map(|o| o.pending.as_ref()).flat_map(|p| p.inputs.iter().copied()).collect();
+        self.state
+            .coins
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.value, c.spent || c.held || c.dropped || c.asset_id != zcrypt_shield::ASSET_ZCRYPT || reserved.contains(&i)))
+            .collect()
     }
 
     fn quote(&self) -> Quote {
@@ -145,7 +174,7 @@ impl Desk {
             min_sats: self.cfg.min_sats,
             max_sats: self.cfg.max_sats,
             stock_atomic: sale::stock(&self.coin_table(), N_IN),
-            min_conf: self.cfg.min_conf,
+            min_conf: self.cfg.conf.min_conf,
             network: network_name(self.cfg.network).to_string(),
             ttl_secs: self.cfg.ttl_secs,
             btc_usd: if self.cfg.btc_usd_fixed > 0.0 { self.cfg.btc_usd_fixed } else { self.btc_usd.0 },
@@ -197,6 +226,10 @@ impl Desk {
             confirmations: 0,
             zcrypt_atomic: 0,
             zc_txhash: String::new(),
+            need_conf: self.cfg.conf.required(sats),
+            ontime_sats: 0,
+            excess_sats: 0,
+            pending: None,
         };
         self.state.next_btc_index += 1;
         self.state.orders.push(o.clone());
@@ -222,6 +255,35 @@ impl Desk {
         std::fs::rename(&tmp, &self.cfg.state_path).map_err(|e| format!("state rename: {e}"))
     }
 
+    /// Check every recorded coin against the commitment tree, once per run: a coin whose
+    /// commitment is not a leaf does not exist and is dropped from the stock (and one that
+    /// was dropped but is a leaf after all comes back). The node has no single-leaf query,
+    /// so this reads the whole leaf list, the same read every payout already makes.
+    fn check_coins_on_chain(&mut self, zc: &Zcrypt) -> Result<(), String> {
+        if zc.height()? < self.state.scan_height {
+            return Err("the node is behind this desk's scan height; coin check postponed".to_string());
+        }
+        let leaves: HashSet<[u64; 8]> = zc.leaves()?.into_iter().collect();
+        let mut changed = false;
+        for c in self.state.coins.iter_mut().filter(|c| !c.spent && !c.held) {
+            let on_chain = leaves.contains(&c.coin().commitment());
+            if on_chain == c.dropped {
+                c.dropped = !on_chain;
+                changed = true;
+                if on_chain {
+                    println!("[sale] coin of {} atomic is in the commitment tree after all: restored", c.value);
+                } else {
+                    eprintln!("[sale] DROPPED a recorded coin of {} atomic: it is not in the commitment tree (a note for a coin that does not exist)", c.value);
+                }
+            }
+        }
+        self.leaves_checked = true;
+        if changed {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     /// Scan new ZCrypt blocks for coins paid to the desk (funding from the foundation
     /// wallet, and this desk's own change). Bounded per pass so a long gap catches up in
     /// steps while orders keep being served.
@@ -232,7 +294,7 @@ impl Desk {
         if from > to {
             return Ok(());
         }
-        let known: HashSet<[u64; 8]> = self.state.coins.iter().map(|c| c.coin().commitment()).collect();
+        let mut known: HashSet<[u64; 8]> = self.state.coins.iter().map(|c| c.coin().commitment()).collect();
         let mut found = Vec::new();
         for h in from..=to {
             for raw in zc.block_txs(h)? {
@@ -245,10 +307,23 @@ impl Desk {
                 for stx in &stxs {
                     for n in &stx.enc_notes {
                         let Some(ct) = kem::ciphertext_from_bytes(n) else { continue };
-                        if let Some(coin) = self.account.receive(&ct) {
-                            if coin.value > 0 && !known.contains(&coin.commitment()) {
-                                found.push(coin);
-                            }
+                        let Some(coin) = self.account.receive(&ct) else { continue };
+                        if coin.value == 0 {
+                            continue;
+                        }
+                        // A note is only a claim. The coin exists when its commitment is
+                        // one of the outputs this very transaction added to the tree;
+                        // anyone can encrypt a note that names a value under a made-up blind.
+                        let com = coin.commitment();
+                        if !stx.output_commitments.contains(&com) {
+                            eprintln!(
+                                "[sale] ignored a note at height {h} claiming {} atomic: its coin is not an output of the transaction",
+                                coin.value
+                            );
+                            continue;
+                        }
+                        if known.insert(com) {
+                            found.push(coin);
                         }
                     }
                 }
@@ -262,26 +337,134 @@ impl Desk {
         self.persist()
     }
 
-    /// Pay `atomic` ZCRYPT to `order` from the desk's coins. Marks inputs spent and records
-    /// the change coin only after the node accepted the transaction.
-    fn pay(&mut self, zc: &Zcrypt, order_idx: usize, atomic: u64) -> Result<(), String> {
+    /// Pay `due` to `order` from the desk's coins. The payout is written to the state file
+    /// as PENDING (its tx hash, its inputs, its change coin) before the broadcast, so a
+    /// broadcast that times out while the transaction still lands is resolved from the
+    /// chain ([`Desk::resolve_pending`]) instead of being paid a second time. An order
+    /// that already has a pending payout is re-signed over the SAME inputs.
+    fn pay(&mut self, zc: &Zcrypt, order_idx: usize, due: Settlement) -> Result<(), String> {
+        let atomic = due.zcrypt_atomic;
         let need = atomic.checked_add(MIN_FEE).ok_or("amount overflow")?;
-        let chosen = sale::select_inputs(&self.coin_table(), need, N_IN).ok_or("insufficient stock")?;
+        let chosen = match &self.state.orders[order_idx].pending {
+            Some(p) => p.inputs.clone(),
+            None => sale::select_inputs(&self.coin_table(), need, N_IN).ok_or("insufficient stock")?,
+        };
         let inputs: Vec<Coin> = chosen.iter().map(|&i| self.state.coins[i].coin()).collect();
         let to = keys::Address::from_bech32(&self.state.orders[order_idx].zc_address).ok_or("bad order address")?;
         let blind = keys::random_blind();
         let out = keys::out_coin(&to, atomic, blind);
         let note = kem::ciphertext_to_bytes(&keys::encrypt_note(&to, atomic, blind));
         let (tx, change) = swap::build_zcrypt_transfer(zc, &inputs, out, note, &self.account, MIN_FEE)?;
-        let hash = zc.broadcast(&tx)?;
-        for &i in &chosen {
-            self.state.coins[i].spent = true;
+        let txhash = sale::tx_hash(&tx);
+        let change_idx = (change.value > 0).then(|| {
+            self.state.coins.push(CoinRec { held: true, ..CoinRec::from_coin(&change) });
+            self.state.coins.len() - 1
+        });
+        let attempt = PayoutAttempt { txhash: txhash.clone(), change: change_idx, at: now() };
+        let order = &mut self.state.orders[order_idx];
+        match &mut order.pending {
+            Some(p) => p.attempts.push(attempt),
+            None => {
+                order.pending =
+                    Some(PendingPayout { inputs: chosen, zcrypt_atomic: atomic, excess_sats: due.excess_sats, attempts: vec![attempt] })
+            }
         }
-        if change.value > 0 {
-            self.state.coins.push(CoinRec::from_coin(&change));
+        if let Err(e) = self.persist() {
+            // Not on disk, so not broadcast: a crash right after would forget the payout.
+            self.drop_attempt(order_idx, &txhash);
+            return Err(e);
         }
-        self.state.orders[order_idx].mark_paid(atomic, hash);
+        match zc.broadcast(&tx) {
+            Ok(_) => self.finalize(order_idx, &txhash),
+            Err(e) if sale::broadcast_refused(&e) => {
+                // CheckTx said no: the transaction is in no mempool and cannot land.
+                self.drop_attempt(order_idx, &txhash);
+                self.persist()?;
+                Err(e)
+            }
+            Err(e) => Err(format!("broadcast outcome unknown ({e}); payout {txhash} stays pending until the chain shows what happened")),
+        }
+    }
+
+    /// Forget one attempt that provably never reached a mempool. Its change coin never
+    /// existed; the pending record goes with its last attempt.
+    fn drop_attempt(&mut self, order_idx: usize, txhash: &str) {
+        let Some(p) = &mut self.state.orders[order_idx].pending else { return };
+        let Some(k) = p.attempts.iter().position(|a| a.txhash == txhash) else { return };
+        let gone = p.attempts.remove(k);
+        if p.attempts.is_empty() {
+            self.state.orders[order_idx].pending = None;
+        }
+        if let Some(c) = gone.change.and_then(|i| self.state.coins.get_mut(i)) {
+            c.held = false;
+            c.dropped = true;
+        }
+    }
+
+    /// The attempt `txhash` of the order's pending payout is in a block with code 0: spend
+    /// the inputs, release its change coin, drop the change of every other attempt (they
+    /// spend the same inputs, so they can no longer land) and mark the order paid.
+    fn finalize(&mut self, order_idx: usize, txhash: &str) -> Result<(), String> {
+        let Some(p) = self.state.orders[order_idx].pending.clone() else {
+            return Err("no pending payout to finalize".to_string());
+        };
+        for &i in &p.inputs {
+            if let Some(c) = self.state.coins.get_mut(i) {
+                c.spent = true;
+            }
+        }
+        for a in &p.attempts {
+            if let Some(c) = a.change.and_then(|i| self.state.coins.get_mut(i)) {
+                c.held = false;
+                c.dropped = a.txhash != txhash;
+            }
+        }
+        let order = &mut self.state.orders[order_idx];
+        order.mark_paid(p.zcrypt_atomic, p.excess_sats, txhash.to_string());
+        if p.excess_sats > 0 {
+            eprintln!(
+                "[sale] order {}: EXCESS {} sats received at {} and NOT paid for. Settle it by hand.",
+                order.id, p.excess_sats, order.btc_address
+            );
+        }
         self.persist()
+    }
+
+    /// Bring an order's pending payout forward: ask the node about every attempt and act
+    /// on [`sale::resolve_pending`]. A node that cannot answer decides nothing.
+    fn resolve_pending(&mut self, zc: &Zcrypt, order_idx: usize) -> Result<(), String> {
+        let Some(p) = self.state.orders[order_idx].pending.clone() else { return Ok(()) };
+        let id = self.state.orders[order_idx].id.clone();
+        let mut lookups = Vec::with_capacity(p.attempts.len());
+        for a in &p.attempts {
+            lookups.push(zc.tx_result_code(&a.txhash)?);
+        }
+        match sale::resolve_pending(&p, &lookups, now()) {
+            PendingStep::Wait => Ok(()),
+            PendingStep::Finalize(k) => {
+                let txhash = p.attempts[k].txhash.clone();
+                println!("[sale] order {id}: pending payout {txhash} is in a block; paid");
+                self.finalize(order_idx, &txhash)
+            }
+            PendingStep::Clear => {
+                eprintln!("[sale] order {id}: every payout attempt failed at delivery ({lookups:?}); releasing its coins and paying afresh");
+                for a in &p.attempts {
+                    if let Some(c) = a.change.and_then(|i| self.state.coins.get_mut(i)) {
+                        c.held = false;
+                        c.dropped = true;
+                    }
+                }
+                self.state.orders[order_idx].pending = None;
+                self.persist()
+            }
+            PendingStep::Retry => {
+                eprintln!(
+                    "[sale] order {id}: payout not in a block after {} attempt(s); signing a replacement over the same coins",
+                    p.attempts.len()
+                );
+                self.pay(zc, order_idx, Settlement { zcrypt_atomic: p.zcrypt_atomic, excess_sats: p.excess_sats })
+            }
+        }
     }
 }
 
@@ -304,26 +487,60 @@ fn parse_network(s: &str) -> Result<Network, String> {
     })
 }
 
-/// One pass: new coins, then every open order.
-fn tick(desk: &Arc<Mutex<Desk>>, zc: &Zcrypt, esplora: &Esplora) {
+/// The unspent outputs at `addr` as one Esplora sees them, with confirmations counted
+/// against that same Esplora's tip.
+fn seen_utxos(esplora: &Esplora, addr: &str, tip: u64) -> Result<Vec<SeenUtxo>, String> {
+    Ok(esplora
+        .address_utxos(addr)?
+        .into_iter()
+        .map(|u| SeenUtxo {
+            outpoint: format!("{}:{}", u.txid, u.vout),
+            value: u.value,
+            confs: match (u.confirmed, u.block_height) {
+                (true, Some(h)) if tip >= h => (tip - h + 1).min(u32::MAX as u64) as u32,
+                _ => 0,
+            },
+        })
+        .collect())
+}
+
+/// One pass: new coins, pending payouts, then every open order. `esplora2` is the optional
+/// second Bitcoin source.
+fn tick(desk: &Arc<Mutex<Desk>>, zc: &Zcrypt, esplora: &Esplora, esplora2: Option<&Esplora>) {
     desk.lock().unwrap().refresh_btc_usd();
+    {
+        let mut d = desk.lock().unwrap();
+        if !d.leaves_checked {
+            if let Err(e) = d.check_coins_on_chain(zc) {
+                eprintln!("[sale] coin check: {e}");
+            }
+        }
+    }
     if let Err(e) = desk.lock().unwrap().scan(zc) {
         eprintln!("[sale] scan: {e}");
     }
-    let (open, min_conf, ttl) = {
+    // Payouts in flight come first: an order with one is never paid from other coins.
+    let pending: Vec<usize> = {
+        let d = desk.lock().unwrap();
+        d.state.orders.iter().enumerate().filter(|(_, o)| o.pending.is_some()).map(|(i, _)| i).collect()
+    };
+    for i in pending {
+        let mut d = desk.lock().unwrap();
+        if let Err(e) = d.resolve_pending(zc, i) {
+            eprintln!("[sale] order {}: pending payout: {e}", d.state.orders[i].id);
+        }
+    }
+    let open: Vec<(usize, String)> = {
         let d = desk.lock().unwrap();
         let t = now();
-        let open: Vec<(usize, String)> = d
-            .state
+        d.state
             .orders
             .iter()
             .enumerate()
             .filter(|(_, o)| o.needs_watch(t, d.cfg.ttl_secs))
             .map(|(i, o)| (i, o.btc_address.clone()))
-            .collect();
-        (open, d.cfg.min_conf, d.cfg.ttl_secs)
+            .collect()
     };
-    let _ = ttl;
     if open.is_empty() {
         return;
     }
@@ -334,34 +551,47 @@ fn tick(desk: &Arc<Mutex<Desk>>, zc: &Zcrypt, esplora: &Esplora) {
             return;
         }
     };
+    let second = match esplora2.map(|e| e.tip_height().map(|t| (e, t))) {
+        Some(Ok(x)) => Some(x),
+        Some(Err(e)) => {
+            // Two sources are configured: without the second nothing can be confirmed.
+            eprintln!("[sale] second esplora tip: {e}");
+            return;
+        }
+        None => None,
+    };
     for (i, addr) in open {
-        let utxos = match esplora.address_utxos(&addr) {
-            Ok(u) => u,
+        let seen = seen_utxos(esplora, &addr, tip).and_then(|a| match second {
+            Some((e2, tip2)) => seen_utxos(e2, &addr, tip2).map(|b| (a, Some(b))),
+            None => Ok((a, None)),
+        });
+        let (a, b) = match seen {
+            Ok(x) => x,
             Err(e) => {
                 eprintln!("[sale] esplora {addr}: {e}");
                 continue;
             }
         };
-        let paid: u64 = utxos.iter().map(|u| u.value).sum();
-        let confs = utxos
-            .iter()
-            .map(|u| match (u.confirmed, u.block_height) {
-                (true, Some(h)) if tip >= h => (tip - h + 1).min(u32::MAX as u64) as u32,
-                _ => 0,
-            })
-            .min()
-            .unwrap_or(0);
+        let (utxos, agree) = sale::merge_sources(&a, b.as_deref());
         let mut d = desk.lock().unwrap();
-        let due = d.state.orders[i].observe(now(), paid, confs, min_conf);
+        let id = d.state.orders[i].id.clone();
+        if !agree {
+            eprintln!("[sale] order {id}: the two Bitcoin sources DISAGREE about {addr}; nothing is paid until they agree");
+        }
+        let pay = sale::tally(&utxos, d.state.orders[i].sats, &d.cfg.conf);
+        let quote = d.quote();
+        let due = d.state.orders[i].observe(now(), &pay, &quote);
         if let Err(e) = d.persist() {
             eprintln!("[sale] persist: {e}");
         }
-        if let Some(atomic) = due {
-            let id = d.state.orders[i].id.clone();
-            println!("[sale] order {id}: {paid} sats confirmed ({confs}); paying {atomic} atomic ZCRYPT");
-            match d.pay(zc, i, atomic) {
+        if let Some(due) = due {
+            println!(
+                "[sale] order {id}: {} of {} sats confirmed ({}/{}); paying {} atomic ZCRYPT, {} sats excess",
+                pay.ready_sats, pay.total_sats, pay.confirmations, pay.need_conf, due.zcrypt_atomic, due.excess_sats
+            );
+            match d.pay(zc, i, due) {
                 Ok(()) => println!("[sale] order {id}: paid, tx {}", d.state.orders[i].zc_txhash),
-                Err(e) => eprintln!("[sale] order {id}: payout failed, will retry: {e}"),
+                Err(e) => eprintln!("[sale] order {id}: payout not completed, will retry: {e}"),
             }
         }
     }
@@ -424,7 +654,7 @@ fn route(req: &sale::HttpRequest, desk: &Arc<Mutex<Desk>>) -> (u16, String) {
             match d.new_order(address, sats) {
                 Ok(o) => {
                     println!("[sale] order {}: {} sats, pay to {}", o.id, sats, o.btc_address);
-                    let mc = d.cfg.min_conf;
+                    let mc = d.cfg.conf.min_conf;
                     (200, serde_json::to_string(&o.view(mc)).unwrap())
                 }
                 Err(e) => (400, serde_json::json!({ "error": e }).to_string()),
@@ -434,7 +664,7 @@ fn route(req: &sale::HttpRequest, desk: &Arc<Mutex<Desk>>) -> (u16, String) {
             let id = &p["/order/".len()..];
             let d = desk.lock().unwrap();
             match d.state.orders.iter().find(|o| o.id == id) {
-                Some(o) => (200, serde_json::to_string(&o.view(d.cfg.min_conf)).unwrap()),
+                Some(o) => (200, serde_json::to_string(&o.view(d.cfg.conf.min_conf)).unwrap()),
                 None => (404, "{\"error\":\"no such order\"}".into()),
             }
         }
@@ -507,10 +737,19 @@ fn main() {
         price_file: std::env::var("SALE_PRICE_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         min_sats: env("SALE_MIN_SATS", "20000").parse().unwrap_or(20_000),
         max_sats: env("SALE_MAX_SATS", "100000000").parse().unwrap_or(100_000_000),
-        // Off regtest a payment needs at least one confirmation before the payout.
-        min_conf: {
+        // Off regtest a payment needs at least one confirmation before the payout, and
+        // more as it gets larger. Regtest keeps the one flat number it is given.
+        conf: {
             let c: u32 = env("SALE_MIN_CONF", "1").parse().unwrap_or(1);
-            if network == bitcoin::Network::Regtest { c } else { c.max(1) }
+            if network == bitcoin::Network::Regtest {
+                ConfPolicy::flat(c)
+            } else {
+                ConfPolicy {
+                    min_conf: c.max(1),
+                    conf3_sats: env("SALE_CONF3_SATS", "1000000").parse().unwrap_or(1_000_000),
+                    conf6_sats: env("SALE_CONF6_SATS", "10000000").parse().unwrap_or(10_000_000),
+                }
+            }
         },
         ttl_secs: env("SALE_TTL_SECS", "86400").parse().unwrap_or(86_400),
         state_path: PathBuf::from(env("SALE_STATE", "./zcrypt-sale-state.json")),
@@ -540,8 +779,10 @@ fn main() {
     let poll = Duration::from_secs(env("SALE_POLL_SECS", "20").parse().unwrap_or(20));
     let zc = Zcrypt::new(&env("ZC_URL", "http://localhost:36657"));
     let esplora = Esplora::new(&env("ESPLORA_URL", "https://blockstream.info/api"));
+    let esplora2_url = env("ESPLORA_URL_2", "").trim().to_string();
+    let esplora2 = (!esplora2_url.is_empty()).then(|| Esplora::new(&esplora2_url));
 
-    let desk = Arc::new(Mutex::new(Desk { cfg, account, hd, state, btc_usd: (0.0, 0) }));
+    let desk = Arc::new(Mutex::new(Desk { cfg, account, hd, state, btc_usd: (0.0, 0), leaves_checked: false }));
     desk.lock().unwrap().refresh_btc_usd();
     {
         let d = desk.lock().unwrap();
@@ -552,13 +793,26 @@ fn main() {
             q.price_sats,
             q.btc_usd,
             q.stock_atomic / zcrypt_core::emission::ATOMIC,
-            d.state.coins.iter().filter(|c| !c.spent).count(),
+            d.state.coins.iter().filter(|c| !c.spent && !c.dropped).count(),
             d.state.orders.len(),
             q.min_conf,
             q.network
         );
         if q.price_sats == 0 {
             println!("[sale] price is 0: the desk is CLOSED until SALE_PRICE_SATS or the price file is set");
+        }
+        println!(
+            "[sale] confirmations: {} (3 from {} sats, 6 from {} sats; 0 = tier off), Bitcoin sources: {}",
+            d.cfg.conf.min_conf,
+            d.cfg.conf.conf3_sats,
+            d.cfg.conf.conf6_sats,
+            if esplora2.is_some() { "two, both must agree" } else { "one" }
+        );
+        for o in d.state.orders.iter().filter(|o| o.excess_sats > 0) {
+            eprintln!("[sale] order {}: EXCESS {} sats at {} was not paid for. Settle it by hand.", o.id, o.excess_sats, o.btc_address);
+        }
+        for o in d.state.orders.iter().filter(|o| o.pending.is_some()) {
+            println!("[sale] order {}: a payout is pending and will be resolved from the chain", o.id);
         }
     }
 
@@ -576,7 +830,7 @@ fn main() {
     });
 
     loop {
-        tick(&desk, &zc, &esplora);
+        tick(&desk, &zc, &esplora, esplora2.as_ref());
         std::thread::sleep(poll);
     }
 }

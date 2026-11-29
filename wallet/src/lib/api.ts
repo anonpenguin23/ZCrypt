@@ -242,3 +242,114 @@ export async function openCoinShare(
     shareLink(channel, `Attach ${name} from Downloads. That file is the ZCrypt payment.`, subject),
   );
 }
+
+/** The event the backend sends when it locks the wallet on its own (auto-lock). */
+export const LOCKED_EVENT = "zcrypt-locked";
+
+/** Tell the backend the owner is at the wallet. The desktop auto-lock counts from the last call. */
+export const noteActivity = () => call<boolean>("note_activity");
+
+/**
+ * Tell the backend the app went to the background (`hidden`) or came back. Coming back
+ * applies the auto-lock to the time away; the answer is whether the wallet is locked now.
+ */
+export const appVisibility = (hidden: boolean) => call<boolean>("app_visibility", { hidden });
+
+/** The validator's node setup line (its signing key). Asks for the wallet password every time. */
+export const validatorNodeKey = (password: string) => call<string>("validator_node_key", { password });
+
+/** The status line of the automatic first reward claim (part of `wallet_health`). */
+export interface RewardNotice {
+  text: string;
+  /** A claim was held back to protect the balance. */
+  warn: boolean;
+}
+
+/** A payment command on a phone answers with this prefix when it has no fresh confirmation. */
+export const needsConfirm = (e: unknown) => /^confirm:/.test(String(e instanceof Error ? e.message : e));
+
+/**
+ * The token bridge (USDT on Ethereum in, zUSDT out, and back; other tokens the same way).
+ * Amounts are base units of the coin, with `decimals` decimals.
+ */
+export interface UsdtToken {
+  /** The coin on ZCrypt, e.g. "zUSDT". */
+  ticker: string;
+  /** The token on Ethereum, e.g. "USDT". */
+  symbol: string;
+}
+export interface UsdtInfo {
+  available: boolean;
+  reason: string;
+  /** Every token this wallet offers. The rest describes the one asked for. */
+  tokens: UsdtToken[];
+  ticker: string;
+  symbol: string;
+  decimals: number;
+  asset_id: string;
+  min_amount: number;
+  mint_fee: number;
+  redeem_fee: number;
+  balance: number;
+}
+export interface UsdtDepositSeen {
+  tx: string;
+  log_index: number;
+  ticker: string;
+  symbol: string;
+  value: number;
+  block: number;
+  /**
+   * "confirming" (on Ethereum, not final yet), "final" (final, the bridge has not picked it
+   * up yet), "seen" (the bridge is minting the coin), "minted", or "too_small" (below the
+   * smallest deposit: it will not arrive).
+   */
+  status: string;
+  note: string;
+  /** For "confirming": about how many seconds until Ethereum makes it final. */
+  eta_secs?: number;
+}
+
+/** The stage of a deposit, for both wallet shells: 1 to 3 of 3, or 0 for one that will not arrive. */
+export function usdtDepositStage(x: UsdtDepositSeen, coin: string): { step: number; title: string; detail: string } {
+  switch (x.status) {
+    case "minted":
+      return { step: 3, title: "Arrived", detail: "In this wallet" };
+    case "seen":
+    case "final":
+      return { step: 2, title: `Minting ${coin}`, detail: "Final on Ethereum. The coin is being made on ZCrypt" };
+    case "too_small":
+      return { step: 0, title: "Too small", detail: "Below the smallest deposit. It will not arrive" };
+    default: {
+      const mins = Math.max(1, Math.ceil((x.eta_secs ?? 900) / 60));
+      return { step: 1, title: "Seen on Ethereum", detail: `Waiting for Ethereum to make it final, about ${mins} min` };
+    }
+  }
+}
+export interface UsdtDeposit {
+  address: string;
+  watching: number;
+  sidecars: number;
+  deposits: UsdtDepositSeen[];
+}
+export interface UsdtRedeem {
+  index: number;
+  amount: number;
+  receive: number;
+  to: string;
+  /** "burning" | "waiting" | "locked" | "collecting" | "paid" | "released" | "refunded" */
+  status: string;
+  note: string;
+  escrow: string;
+  timeout_height: number;
+  started_at: number;
+  done: boolean;
+  ticker: string;
+  symbol: string;
+  decimals: number;
+}
+export const usdtInfo = (token?: string) => call<UsdtInfo>("usdt_info", { token: token ?? null });
+export const usdtDepositAddress = () => call<UsdtDeposit>("usdt_deposit_address");
+export const usdtRedeem = (amount: string, to: string, token?: string) => call<UsdtRedeem>("usdt_redeem", { amount, to, token: token ?? null });
+export const usdtRedeems = () => call<UsdtRedeem[]>("usdt_redeems");
+export const usdtRedeemProgress = () => call<UsdtRedeem[]>("usdt_redeem_progress");

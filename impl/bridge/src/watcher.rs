@@ -97,7 +97,8 @@ pub struct PendingRedeem {
     /// follows whichever one is mined (see [`confirmed_other_funding`]).
     #[serde(default)]
     pub prior_fundings: Vec<(String, u32)>,
-    /// How many times the CLTV refund was re-broadcast at a higher fee.
+    /// Fee steps the CLTV refund has taken: one per re-broadcast at a higher fee, and one
+    /// per attempt the node rejected for its fee (the first broadcast included).
     #[serde(default)]
     pub refund_bumps: u32,
 }
@@ -383,6 +384,165 @@ pub struct TickReport {
     /// ZCrypt blocks still unscanned after this tick (`tip - cursor`). The daemon calls
     /// again immediately while this is non-zero.
     pub behind: i64,
+    /// True when the solvency stop held back NEW redeem fundings this tick (see
+    /// [`SolvencyGuard`]). Sweeps, refunds and finalizes ran as usual.
+    pub redeem_funding_paused: bool,
+    /// The solvency finding of this tick when it did not pause funding (warn mode, or a
+    /// check that could not be completed). The daemon prints it at a limited rate.
+    pub solvency_warning: Option<String>,
+}
+
+/// What the solvency stop does when the zBTC supply exceeds the BTC this watcher can see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolvencyMode {
+    /// No check.
+    Off,
+    /// Report the shortfall, keep funding redeems.
+    Warn,
+    /// Report the shortfall and fund no NEW redeem while it lasts.
+    Enforce,
+}
+
+/// The solvency stop: before a tick funds any redeem, the zBTC supply on ZCrypt is compared
+/// with the BTC this watcher can account for. Paying out against supply that has no BTC
+/// behind it (an unbacked mint, a lost sweep, a drained wallet) empties the reserve for
+/// the honest holders, so on a shortfall above `tolerance_sat` new fundings wait.
+///
+/// The accounted BTC is what the watcher's own state and wallet show (see
+/// [`accounted_reserve_sat`]). It is a LOWER-BOUND view and misses, by construction:
+/// reserve BTC held outside the operator wallet (declare it in `offline_reserve_sat`),
+/// the Bitcoin miner fees the reserve has paid (sweeps, fundings, refunds and fee bumps
+/// come out of the reserve while the supply stays 1:1), and deposits minted in ZCrypt
+/// blocks the watcher has not scanned. That is why the daemon defaults to
+/// [`SolvencyMode::Warn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolvencyGuard {
+    pub mode: SolvencyMode,
+    /// Shortfall (satoshis) that is still tolerated.
+    pub tolerance_sat: u64,
+    /// Reserve BTC the operator holds outside the watcher's bitcoind wallet (cold storage).
+    /// Taken on the operator's word: the watcher cannot verify it.
+    pub offline_reserve_sat: u64,
+}
+
+impl SolvencyGuard {
+    /// No solvency check (one-shot callers, tests, regtest drivers).
+    pub const OFF: SolvencyGuard = SolvencyGuard { mode: SolvencyMode::Off, tolerance_sat: 0, offline_reserve_sat: 0 };
+}
+
+/// The solvency mode for `network` from the operator's setting (`off`, `warn`, `enforce`;
+/// unset means warn on Bitcoin mainnet and off elsewhere). Anything else is an error: a
+/// typo must not silently turn the check off.
+pub fn solvency_mode_policy(network: bitcoin::Network, requested: Option<&str>) -> Result<SolvencyMode, String> {
+    match requested.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => Ok(if network == bitcoin::Network::Bitcoin { SolvencyMode::Warn } else { SolvencyMode::Off }),
+        Some("off" | "0" | "false" | "no") => Ok(SolvencyMode::Off),
+        Some("warn") => Ok(SolvencyMode::Warn),
+        Some("enforce" | "on" | "1" | "true" | "yes") => Ok(SolvencyMode::Enforce),
+        Some(other) => Err(format!("WATCHER_SOLVENCY_GUARD: unknown value {other:?} (use off, warn or enforce)")),
+    }
+}
+
+/// The BTC (satoshis) this watcher can account for against the zBTC supply:
+///   - the operator wallet balance (`wallet_sat`, unconfirmed incoming included, so a
+///     broadcast sweep or refund is already in it),
+///   - reserve BTC the operator declared as held elsewhere (`offline_sat`),
+///   - shield deposits whose zBTC is minted and whose BTC is not swept yet (still in the
+///     user-funded HTLC, claimable by the reserve key),
+///   - redeem HTLCs funded from the wallet whose burn is not finalized yet (pending
+///     redeems, and funding intents with a funding on record). The zBTC of each is still
+///     in the supply until the finalize, so its BTC counts until then, claimed or not.
+///
+/// A pending redeem with a refund in flight is counted here AND, while the refund sits in
+/// the node's mempool, in the wallet balance. The overlap is at most the value of the
+/// redeems being refunded and errs toward not pausing.
+pub fn accounted_reserve_sat(state: &WatcherState, wallet_sat: u64, offline_sat: u64, swept: &HashSet<[u8; 32]>) -> u64 {
+    let mut unswept: HashMap<&str, u64> = HashMap::new();
+    for d in state.tracked.iter().filter(|d| d.claimed).chain(state.deferred.iter().map(|d| &d.deposit)) {
+        if d.escrow_id_bytes().is_some_and(|e| !swept.contains(&e)) {
+            unswept.insert(d.escrow_id.as_str(), d.value);
+        }
+    }
+    let deposits = unswept.values().fold(0u64, |a, v| a.saturating_add(*v));
+    let pending = state.pending.iter().fold(0u64, |a, p| a.saturating_add(p.value_sat));
+    let in_flight = state
+        .funding
+        .iter()
+        .filter(|i| i.funding.is_some())
+        .fold(0u64, |a, i| a.saturating_add(i.funding_value_sat.unwrap_or(i.value_sat)));
+    wallet_sat.saturating_add(offline_sat).saturating_add(deposits).saturating_add(pending).saturating_add(in_flight)
+}
+
+/// The minted supply of `asset` as consensus reports it (`/asset/id/<id>`, field `minted`).
+fn asset_supply(zc: &dyn ZcNode, asset: u64) -> Result<u64, String> {
+    let raw = zc.query(&format!("/asset/id/{asset}"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    v.get("minted").and_then(|m| m.as_u64()).ok_or_else(|| "asset record has no minted supply".to_string())
+}
+
+/// Run the solvency stop for this tick. Returns whether NEW redeem fundings must wait.
+///
+/// Enforce mode fails CLOSED on a check it cannot complete (supply or balance unreadable):
+/// a node that cannot say what the wallet holds cannot fund from it either. One case is
+/// reported without pausing even in enforce mode: a shortfall measured while the scan is
+/// still behind the ZCrypt tip, because deposits minted in the unscanned blocks are in the
+/// supply and not yet in the watcher's books.
+fn solvency_pause(
+    guard: &SolvencyGuard,
+    state: &WatcherState,
+    zc: &dyn ZcNode,
+    operator_btc: &dyn BtcBackend,
+    zbtc_asset: u64,
+    swept: &HashSet<[u8; 32]>,
+    report: &mut TickReport,
+) -> bool {
+    if guard.mode == SolvencyMode::Off {
+        return false;
+    }
+    let enforce = guard.mode == SolvencyMode::Enforce;
+    let read = asset_supply(zc, zbtc_asset)
+        .map_err(|e| format!("zBTC supply: {e}"))
+        .and_then(|supply| operator_btc.wallet_balance_sat().map(|w| (supply, w)).map_err(|e| format!("wallet balance: {e}")));
+    let (supply, wallet) = match read {
+        Ok(x) => x,
+        Err(e) if enforce => {
+            report.errors.push(format!("solvency check could not be completed ({e}); redeem funding paused this tick"));
+            report.redeem_funding_paused = true;
+            return true;
+        }
+        Err(e) => {
+            report.solvency_warning = Some(format!("solvency check could not be completed ({e})"));
+            return false;
+        }
+    };
+    let accounted = accounted_reserve_sat(state, wallet, guard.offline_reserve_sat, swept);
+    let shortfall = supply.saturating_sub(accounted);
+    if shortfall <= guard.tolerance_sat {
+        return false;
+    }
+    let detail = format!(
+        "supply {supply} sats, accounted {accounted} sats (wallet {wallet}, declared offline {}), shortfall {shortfall} sats, tolerance {}",
+        guard.offline_reserve_sat, guard.tolerance_sat
+    );
+    if enforce && report.behind == 0 {
+        report.errors.push(format!("*** zBTC supply exceeds the reserve this watcher can see; redeem funding paused *** {detail}"));
+        report.redeem_funding_paused = true;
+        return true;
+    }
+    report.solvency_warning = Some(if report.behind > 0 {
+        format!("zBTC supply exceeds the reserve this watcher can see, measured {} ZCrypt blocks behind the tip (not conclusive): {detail}", report.behind)
+    } else {
+        format!("zBTC supply exceeds the reserve this watcher can see (warn only, redeem funding continues): {detail}")
+    });
+    false
+}
+
+/// Whether a refund broadcast was turned down for its FEE (too low to relay, or not enough
+/// to replace a conflicting tx in the mempool), as opposed to a transport or wallet error.
+fn refund_fee_rejected(msg: &str) -> bool {
+    ["insufficient fee", "rejecting replacement", "fee not met", "txn-mempool-conflict", "too many potential replacements"]
+        .iter()
+        .any(|m| msg.contains(m))
 }
 
 /// Fee-bumping of the operator wallet's own unconfirmed sends (`bumpfee`). Separate from
@@ -575,6 +735,29 @@ pub fn watcher_tick_persisting(
     // tip. The daemon passes `SCAN_BLOCKS_PER_TICK` so settlement is not stuck behind
     // a multi-hour catch-up.
     max_new_blocks: Option<i64>,
+    persist: &dyn Fn(&WatcherState) -> Result<(), String>,
+) -> Result<TickReport, String> {
+    watcher_tick_guarded(
+        state, zc, operator_btc, reserve, shield_dest, zbtc_asset, min_finalize_margin, fee_target, bumper, max_new_blocks,
+        &SolvencyGuard::OFF, persist,
+    )
+}
+
+/// [`watcher_tick_persisting`] with the solvency stop (see [`SolvencyGuard`]). The daemon
+/// calls this one.
+#[allow(clippy::too_many_arguments)]
+pub fn watcher_tick_guarded(
+    state: &mut WatcherState,
+    zc: &dyn ZcNode,
+    operator_btc: &dyn BtcBackend,
+    reserve: &swap::ReserveKeys<'_>,
+    shield_dest: &Address,
+    zbtc_asset: u64,
+    min_finalize_margin: u64,
+    fee_target: u32,
+    bumper: Option<&dyn FeeBumper>,
+    max_new_blocks: Option<i64>,
+    solvency: &SolvencyGuard,
     persist: &dyn Fn(&WatcherState) -> Result<(), String>,
 ) -> Result<TickReport, String> {
     // Header relay used to run FIRST. A slow Bitcoin RPC then held the whole tick, the
@@ -872,6 +1055,12 @@ pub fn watcher_tick_persisting(
     //    DEADLINE (audit M6): past it, it is promoted to pending so the refund path competes
     //    at the CLTV (and the claim detection runs), and never funded afresh; before it, a
     //    stale funding is fee-bumped when the wallet can.
+    //
+    //    SOLVENCY STOP, before any BTC is committed to a redeem this tick: when the zBTC
+    //    supply exceeds the BTC this watcher can account for, intents with no funding yet
+    //    wait. Everything else (confirmation polling, fee bumps and deadlines of fundings
+    //    already made, sweeps, refunds, finalizes) runs as usual.
+    let fund_paused = solvency_pause(solvency, state, zc, operator_btc, zbtc_asset, &swept, &mut report);
     let mut funded = state.set(&state.funded);
     let mut done = Vec::new();
     for i in 0..state.funding.len() {
@@ -934,6 +1123,9 @@ pub fn watcher_tick_persisting(
         }
         if intent.funding.is_none() && state.retry_after.get(&eid).is_some_and(|&until| tip < until) {
             continue; // backing off after a transient failure; the slot stays claimed
+        }
+        if intent.funding.is_none() && fund_paused {
+            continue; // solvency stop: no new funding this tick; the intent and its slot stay
         }
         match drive_intent(&mut intent, operator_btc, &mut report, tip.max(0) as u64) {
             Ok(IntentStep::Confirmed(p)) => {
@@ -1121,6 +1313,42 @@ pub fn watcher_tick_persisting(
         } else {
             p.refund_seen_height = None;
         }
+        // No confirmed spend and no preimage yet: look at the operator node's own MEMPOOL.
+        // A user can leave a low-fee claim unconfirmed on purpose (and pin it with a large
+        // low-feerate child) so that the CLTV refund is rejected as an insufficient
+        // replacement, take the zBTC back when the burn escrow expires, and confirm the BTC
+        // claim afterwards. The claim's witness already carries the preimage, so the burn
+        // is finalized from it now, exactly as for a confirmed claim.
+        //
+        // Why finalizing on an UNCONFIRMED claim is safe. The preimage opens the hashlock
+        // on both chains. Burning the zBTC with it is wrong only if the operator could
+        // ALSO take the BTC back, and it cannot: a successful finalize removes this entry
+        // from `pending` (the `continue` below), and the CLTV refund is only ever built
+        // for entries still in `pending` with no preimage on record. From then on the BTC
+        // output is the user's alone: the claim branch has no expiry, so the user can
+        // re-broadcast the claim whenever it drops out of a mempool. While a finalize
+        // keeps failing, the stored preimage also keeps the entry away from the refund
+        // code, with the single exception spelled out at the finalize error below.
+        if claim_preimage.is_none() && !refund_spent {
+            match operator_btc.htlc_mempool_claim(&utxo) {
+                Ok(Some(pre)) => {
+                    if hex32(&p.hashlock).is_some_and(|hl| zcrypt_core::nullifier::htlc_hashlock(&pre) == hl) {
+                        report.errors.push(format!(
+                            "finalize {}: the user's BTC claim is in the mempool, unconfirmed; finalizing from its preimage",
+                            p.escrow_id
+                        ));
+                        p.claim_preimage_hex = Some(hex::encode(&pre));
+                        claim_preimage = Some(pre);
+                    } else {
+                        report.errors.push(format!("finalize {}: mempool spend witness is not this escrow's preimage; ignored", p.escrow_id));
+                    }
+                }
+                Ok(None) => {}
+                // No mempool view (sim backend, or a bitcoind before 24): confirmed blocks only.
+                Err(e) if e.contains("not supported") => {}
+                Err(e) => report.errors.push(format!("finalize-mempool {}: {e}", p.escrow_id)),
+            }
+        }
         if refund_spent {
             // Real backends report Refunded at 1 confirmation. Drop the redeem only once the
             // refund is buried past the network floor, so a reorg can still surface the
@@ -1168,35 +1396,70 @@ pub fn watcher_tick_persisting(
                 continue;
             }
             match swap::reserve_finalize_with_preimage(zc, &eid, &preimage, &hl) {
-                Ok(()) => report.finalized += 1,
+                Ok(()) => {
+                    report.finalized += 1;
+                    continue;
+                }
                 Err(e) => {
                     report.errors.push(format!("finalize {}: {e}", p.escrow_id));
                     // Retry from the STORED preimage next tick; the block scan is done.
                     if btc_tip > 0 {
                         p.scanned_to = btc_tip.saturating_sub(1);
                     }
-                    still_pending.push(p);
+                    // A known preimage normally keeps the entry away from the refund below:
+                    // the burn can still go through, and refunding as well would take both
+                    // legs. The one exception: consensus says the burn can NEVER be
+                    // finalized (the escrow expired, so the zBTC is the user's again) AND
+                    // the BTC output has no confirmed spend (the claim was only ever seen
+                    // unconfirmed, or a reorg un-mined it). Then the refund is the only way
+                    // the reserve is not paid out for zBTC that was never burned, so the
+                    // entry goes on to the CLTV refund path. Any doubt (escrow query failed,
+                    // escrow still claimable, spend state unknown) keeps the entry waiting.
+                    let burn_impossible = matches!(
+                        swap::query_escrow(zc, &eid),
+                        Ok(Some(info)) if info.state == "expired"
+                            || (info.state == "open" && info.timeout_height > 0 && tip.max(0) as u64 >= info.timeout_height)
+                    );
+                    if !(burn_impossible && operator_btc.utxo_unspent(&utxo).unwrap_or(None) == Some(true)) {
+                        still_pending.push(p);
+                        continue;
+                    }
+                    report.errors.push(format!(
+                        "finalize {}: the burn escrow expired while the BTC claim is still unconfirmed; refund path stays open",
+                        p.escrow_id
+                    ));
                 }
             }
-            continue;
         }
         // Unclaimed. Past the CLTV, take the BTC back (bridge M5), then keep watching. A
         // refund that is still unconfirmed REFUND_REBROADCAST_AFTER_BLOCKS later was evicted
         // or is stuck below the going fee rate, so it is re-broadcast at the aggressive fee
         // target plus a growing step (an RBF replacement must outbid the tx it replaces),
         // still capped against the value.
+        //
+        // A FIRST broadcast the node rejects for its fee (a conflicting spend already in
+        // the mempool that it does not outbid, or a fee below the relay floor) takes a fee
+        // step too and waits the same window before the next try. Without that, every tick
+        // re-sent the same fee and was rejected the same way, forever. Other failures (RPC
+        // down, no payout address) are not about the fee: they retry on the next tick.
+        let first_backoff = !regtest
+            && p.refund_txid.is_none()
+            && p.refund_bumps > 0
+            && btc_tip.saturating_sub(p.refund_at_btc) < REFUND_REBROADCAST_AFTER_BLOCKS;
         let refund_stale = !regtest
             && btc_tip.saturating_sub(p.refund_at_btc) >= REFUND_REBROADCAST_AFTER_BLOCKS
             && p.refund_txid
                 .as_deref()
                 .and_then(|t| Txid::from_str(t).ok())
                 .is_some_and(|rt| operator_btc.tx_confirmations(&rt).unwrap_or(0) == 0);
-        if (p.refund_txid.is_none() || refund_stale) && p.locktime > 0 && btc_tip >= p.locktime as u64 {
+        if ((p.refund_txid.is_none() && !first_backoff) || refund_stale) && p.locktime > 0 && btc_tip >= p.locktime as u64 {
             let rebroadcast = p.refund_txid.is_some();
+            // Fee steps this attempt pays: every earlier step, plus one for a re-broadcast.
+            let steps = p.refund_bumps.saturating_add(u32::from(rebroadcast));
             let outcome = (|| -> Result<Txid, String> {
-                let fee = if rebroadcast {
+                let fee = if steps > 0 {
                     let base = swap::htlc_spend_fee_for(operator_btc, 1, utxo.value.to_sat())?.to_sat();
-                    let extra = u64::from(p.refund_bumps.saturating_add(1)).saturating_mul(RESWEEP_FEE_STEP_SATS);
+                    let extra = u64::from(steps).saturating_mul(RESWEEP_FEE_STEP_SATS);
                     Amount::from_sat(crate::cap_fee_for_value(base.saturating_add(extra), utxo.value.to_sat(), 500)?)
                 } else {
                     swap::htlc_spend_fee_for(operator_btc, fee_target, utxo.value.to_sat())?
@@ -1231,7 +1494,7 @@ pub fn watcher_tick_persisting(
                     }
                 }
                 Err(e) => {
-                    if rebroadcast {
+                    if rebroadcast || refund_fee_rejected(&e) {
                         // Rejected (usually: does not outbid the tx still in the mempool).
                         // Wait another window; the next attempt pays one more fee step.
                         p.refund_bumps = p.refund_bumps.saturating_add(1);
@@ -1722,6 +1985,10 @@ mod tests {
         claimed_outpoints: RefCell<HashSet<String>>,
         /// Fail this many upcoming `/htlc/<id>` queries with a transport error (H4 simulation).
         fail_htlc_queries: Cell<u32>,
+        /// The asset's minted supply as `/asset/id/<id>` reports it.
+        minted: Cell<u64>,
+        /// Refuse every `0x5B` claim the way CheckTx refuses one against a closed escrow.
+        reject_claims: Cell<bool>,
     }
     impl FakeZc {
         fn new() -> Self {
@@ -1733,6 +2000,8 @@ mod tests {
                 authority: String::new(),
                 claimed_outpoints: RefCell::new(HashSet::new()),
                 fail_htlc_queries: Cell::new(0),
+                minted: Cell::new(0),
+                reject_claims: Cell::new(false),
             }
         }
         fn remove_escrow(&self, eid: &[u8; 32]) {
@@ -1791,12 +2060,15 @@ mod tests {
                 };
             }
             if path.starts_with("/asset/id/") {
-                return Ok(serde_json::json!({ "authority": self.authority }).to_string());
+                return Ok(serde_json::json!({ "authority": self.authority, "minted": self.minted.get() }).to_string());
             }
             Err(format!("fake: unknown query {path}"))
         }
         fn broadcast(&self, tx: &[u8]) -> Result<String, String> {
             self.broadcasts.borrow_mut().push(tx.to_vec());
+            if tx.first() == Some(&0x5B) && self.reject_claims.get() {
+                return Err("check_tx failed: escrow is not open".into());
+            }
             if tx.first() == Some(&0x5B) && tx.len() > 33 {
                 let eid: [u8; 32] = tx[1..33].try_into().unwrap();
                 if let Some(e) = self.escrows.borrow_mut().get_mut(&eid) {
@@ -1835,6 +2107,14 @@ mod tests {
         proof_for: RefCell<HashMap<Txid, Vec<u8>>>,
         /// Raw tx bodies served by `raw_tx` (fee-bump replacements in tests).
         raw_txs: RefCell<HashMap<Txid, Vec<u8>>>,
+        /// Whether this backend shows its mempool (`htlc_mempool_claim`); off = "not supported".
+        mempool_view: Cell<bool>,
+        /// refund() fails with this message instead of spending.
+        refund_error: RefCell<Option<String>>,
+        /// The fee of every refund() call, rejected ones included.
+        refund_fees: RefCell<Vec<u64>>,
+        /// The wallet balance `wallet_balance_sat` reports; `None` = "not supported".
+        wallet_sat: Cell<Option<u64>>,
         net: Network,
     }
     impl SimBtc {
@@ -1851,6 +2131,10 @@ mod tests {
                 block_of: RefCell::new(HashMap::new()),
                 proof_for: RefCell::new(HashMap::new()),
                 raw_txs: RefCell::new(HashMap::new()),
+                mempool_view: Cell::new(false),
+                refund_error: RefCell::new(None),
+                refund_fees: RefCell::new(vec![]),
+                wallet_sat: Cell::new(None),
                 net: Network::Signet,
             }
         }
@@ -1926,8 +2210,24 @@ mod tests {
             self.utxos.borrow_mut().push(SimUtxo { outpoint: OutPoint { txid, vout: 0 }, value: utxo.value, script: ScriptBuf::new(), mined_at: None, spend: None });
             Ok(txid)
         }
-        fn refund(&self, utxo: &HtlcUtxo, _: &Key, _: u32, _: &Address, _: Amount) -> Result<Txid, String> {
+        fn htlc_mempool_claim(&self, utxo: &HtlcUtxo) -> Result<Option<Vec<u8>>, String> {
+            if !self.mempool_view.get() {
+                return Err("mempool spend lookup not supported by this backend".into());
+            }
+            Ok(self.utxos.borrow().iter().find(|u| u.outpoint == utxo.outpoint).and_then(|u| match &u.spend {
+                Some((None, Some(pre))) => Some(pre.clone()),
+                _ => None,
+            }))
+        }
+        fn wallet_balance_sat(&self) -> Result<u64, String> {
+            self.wallet_sat.get().ok_or_else(|| "wallet balance not supported by this backend".to_string())
+        }
+        fn refund(&self, utxo: &HtlcUtxo, _: &Key, _: u32, _: &Address, fee: Amount) -> Result<Txid, String> {
             self.refunds.set(self.refunds.get() + 1);
+            self.refund_fees.borrow_mut().push(fee.to_sat());
+            if let Some(e) = self.refund_error.borrow().clone() {
+                return Err(e);
+            }
             let txid = self.fresh_txid();
             for u in self.utxos.borrow_mut().iter_mut().filter(|u| u.outpoint == utxo.outpoint) {
                 u.spend = Some((None, None));
@@ -2971,6 +3271,298 @@ mod tests {
         assert_eq!(r.refunded, 1, "{:?}", r.errors);
         assert!(st.pending.is_empty());
         assert_eq!(btc.refunds.get(), 2, "nothing re-sent once the output is spent");
+    }
+
+    #[test]
+    fn a_claim_left_in_the_mempool_is_finalized_and_never_refunded() {
+        // The user's BTC claim sits unconfirmed (low fee, pinned). The watcher reads the
+        // preimage from its own mempool and burns the zBTC before the CLTV, so the user
+        // cannot also take the zBTC refund at the escrow expiry.
+        let d = deposit(40);
+        let zc = FakeZc::new();
+        let btc = SimBtc::new(12); // CLTV is 15
+        btc.mempool_view.set(true);
+        btc.add_confirmed(d.utxo.clone(), 10);
+        btc.user_claims(d.utxo.outpoint, &d.preimage); // mempool only
+        zc.set_escrow(d.eid, ASSET, VALUE, d.lock, 100_000, "open");
+        zc.push_block(vec![]);
+        let mut st = WatcherState::default();
+        st.pending.push(pending_redeem(&d, 10));
+        let r = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(r.finalized, 1, "{:?}", r.errors);
+        assert!(r.errors.iter().any(|e| e.contains("in the mempool")), "{:?}", r.errors);
+        assert!(st.pending.is_empty(), "the entry is gone, so no refund can ever be built for it");
+        assert_eq!(zc.escrow_state(&d.eid), "claimed");
+        // Past the CLTV with the claim STILL unconfirmed: the BTC is the user's, no refund.
+        btc.tip.set(40);
+        let r = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(btc.refunds.get(), 0, "{:?}", r.errors);
+        assert_eq!(r.refunded, 0);
+
+        // A finalize that fails while the escrow is still claimable keeps the stored
+        // preimage and still never refunds, even past the CLTV.
+        let d = deposit(41);
+        let zc = FakeZc::new();
+        let btc = SimBtc::new(20);
+        btc.mempool_view.set(true);
+        btc.add_confirmed(d.utxo.clone(), 10);
+        btc.user_claims(d.utxo.outpoint, &d.preimage);
+        zc.set_escrow(d.eid, ASSET, VALUE, d.lock, 100_000, "open");
+        zc.reject_claims.set(true);
+        zc.push_block(vec![]);
+        let mut st = WatcherState::default();
+        st.pending.push(pending_redeem(&d, 10));
+        let r = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(r.finalized, 0);
+        assert_eq!(st.pending.len(), 1);
+        assert_eq!(st.pending[0].claim_preimage_hex.as_deref(), Some(hex::encode(d.preimage).as_str()));
+        assert_eq!(btc.refunds.get(), 0, "no refund while the burn can still be finalized");
+        zc.reject_claims.set(false);
+        let r = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(r.finalized, 1, "retried from the stored preimage");
+        assert!(st.pending.is_empty());
+
+        // A backend with no mempool view behaves as before: nothing is learned from an
+        // unconfirmed claim.
+        let d = deposit(42);
+        let zc = FakeZc::new();
+        let btc = SimBtc::new(12);
+        btc.add_confirmed(d.utxo.clone(), 10);
+        btc.user_claims(d.utxo.outpoint, &d.preimage);
+        zc.set_escrow(d.eid, ASSET, VALUE, d.lock, 100_000, "open");
+        zc.push_block(vec![]);
+        let mut st = WatcherState::default();
+        st.pending.push(pending_redeem(&d, 10));
+        let r = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(r.finalized, 0);
+        assert!(r.errors.is_empty(), "an unsupported mempool view is silent: {:?}", r.errors);
+        assert_eq!(st.pending.len(), 1);
+    }
+
+    #[test]
+    fn a_mempool_spend_that_is_not_this_escrows_preimage_is_ignored() {
+        let d = deposit(43);
+        let zc = FakeZc::new();
+        let btc = SimBtc::new(12);
+        btc.mempool_view.set(true);
+        btc.add_confirmed(d.utxo.clone(), 10);
+        btc.user_claims(d.utxo.outpoint, &[0x77u8; 32]);
+        zc.set_escrow(d.eid, ASSET, VALUE, d.lock, 100_000, "open");
+        zc.push_block(vec![]);
+        let mut st = WatcherState::default();
+        st.pending.push(pending_redeem(&d, 10));
+        let r = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(r.finalized, 0);
+        assert!(st.pending[0].claim_preimage_hex.is_none(), "a wrong preimage is never stored");
+        assert!(zc.broadcasts.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_expired_burn_with_an_unconfirmed_claim_keeps_the_refund_path() {
+        // The claim shows up in the mempool only after the burn escrow expired: the zBTC is
+        // back with the user and can no longer be burned. The BTC has no confirmed spend,
+        // so the CLTV refund is still the right move.
+        let d = deposit(44);
+        let zc = FakeZc::new();
+        let btc = SimBtc::new(20); // past the CLTV (15)
+        btc.mempool_view.set(true);
+        btc.add_confirmed(d.utxo.clone(), 10);
+        btc.user_claims(d.utxo.outpoint, &d.preimage);
+        zc.set_escrow(d.eid, ASSET, VALUE, d.lock, 100_000, "expired");
+        zc.reject_claims.set(true);
+        zc.push_block(vec![]);
+        let mut st = WatcherState::default();
+        st.pending.push(pending_redeem(&d, 10));
+        let r = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(r.finalized, 0);
+        assert_eq!(btc.refunds.get(), 1, "{:?}", r.errors);
+        assert_eq!(st.pending.len(), 1);
+        assert!(st.pending[0].refund_txid.is_some());
+
+        // Same, but the claim is CONFIRMED: the BTC is gone, a refund is never attempted.
+        let d = deposit(45);
+        let zc = FakeZc::new();
+        let btc = SimBtc::new(20);
+        btc.mempool_view.set(true);
+        btc.add_confirmed(d.utxo.clone(), 10);
+        for u in btc.utxos.borrow_mut().iter_mut() {
+            u.spend = Some((Some(12), Some(d.preimage.to_vec())));
+        }
+        zc.set_escrow(d.eid, ASSET, VALUE, d.lock, 100_000, "expired");
+        zc.reject_claims.set(true);
+        zc.push_block(vec![]);
+        let mut st = WatcherState::default();
+        st.pending.push(pending_redeem(&d, 10));
+        let _ = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(btc.refunds.get(), 0);
+        assert_eq!(st.pending.len(), 1, "kept for the operator to look at");
+    }
+
+    #[test]
+    fn a_fee_rejected_first_refund_takes_a_fee_step_and_waits() {
+        // The first CLTV refund is rejected for its fee (a conflicting spend sits in the
+        // mempool). Each rejection adds a fee step, one attempt per waiting window.
+        let d = deposit(46);
+        let zc = FakeZc::new();
+        let btc = SimBtc::new(15);
+        btc.add_confirmed(d.utxo.clone(), 10);
+        *btc.refund_error.borrow_mut() = Some("JSON-RPC error: insufficient fee, rejecting replacement".into());
+        zc.set_escrow(d.eid, ASSET, VALUE, d.lock, 100_000, "open");
+        zc.push_block(vec![]);
+        let mut st = WatcherState::default();
+        st.pending.push(pending_redeem(&d, 10));
+        let _ = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(btc.refunds.get(), 1);
+        assert_eq!(st.pending[0].refund_bumps, 1, "the rejected first attempt counts as a fee step");
+        assert!(st.pending[0].refund_txid.is_none());
+        let _ = tick(&mut st, &zc, &btc, &d.reserve);
+        btc.tip.set(15 + REFUND_REBROADCAST_AFTER_BLOCKS - 1);
+        let _ = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(btc.refunds.get(), 1, "no retry inside the waiting window");
+        btc.tip.set(15 + REFUND_REBROADCAST_AFTER_BLOCKS);
+        let _ = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(btc.refunds.get(), 2);
+        assert_eq!(st.pending[0].refund_bumps, 2);
+        // Accepted on the third try, one window later, at a fee above both rejected ones.
+        *btc.refund_error.borrow_mut() = None;
+        btc.tip.set(15 + 2 * REFUND_REBROADCAST_AFTER_BLOCKS);
+        let _ = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(btc.refunds.get(), 3);
+        assert!(st.pending[0].refund_txid.is_some());
+        let fees = btc.refund_fees.borrow().clone();
+        assert!(fees[1] >= fees[0] + RESWEEP_FEE_STEP_SATS, "{fees:?}");
+        assert!(fees[2] > fees[1], "{fees:?}");
+        let cap = crate::cap_fee_for_value(u64::MAX, VALUE, 500).unwrap();
+        assert!(fees.iter().all(|f| *f <= cap), "every step stays under the value cap {cap}: {fees:?}");
+
+        // A failure that is not about the fee takes no step and is retried on the next tick.
+        let d = deposit(47);
+        let zc = FakeZc::new();
+        let btc = SimBtc::new(15);
+        btc.add_confirmed(d.utxo.clone(), 10);
+        *btc.refund_error.borrow_mut() = Some("connection refused".into());
+        zc.set_escrow(d.eid, ASSET, VALUE, d.lock, 100_000, "open");
+        zc.push_block(vec![]);
+        let mut st = WatcherState::default();
+        st.pending.push(pending_redeem(&d, 10));
+        let _ = tick(&mut st, &zc, &btc, &d.reserve);
+        let _ = tick(&mut st, &zc, &btc, &d.reserve);
+        assert_eq!(btc.refunds.get(), 2);
+        assert_eq!(st.pending[0].refund_bumps, 0);
+    }
+
+    fn unfunded_intent(d: &Deposit, locktime: u32) -> FundingIntent {
+        FundingIntent {
+            escrow_id: hex::encode(d.eid),
+            hashlock: hex::encode(d.lock),
+            script_hex: hex::encode(d.utxo.script.as_bytes()),
+            value_sat: VALUE,
+            locktime,
+            funding: None,
+            funding_value_sat: None,
+            funding_height: None,
+            zc_timeout: 0,
+            last_bump_btc: 0,
+            bumps: 0,
+            prior_fundings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_solvency_stop_pauses_new_redeem_fundings_only() {
+        let guarded = |st: &mut WatcherState, zc: &FakeZc, btc: &SimBtc, reserve: &Key, g: &SolvencyGuard| {
+            watcher_tick_guarded(
+                st, zc, btc, &swap::ReserveKeys::single(reserve), &dest(), ASSET, swap::default_finalize_margin(Network::Signet), 3, None, None,
+                g, &|_| Ok(()),
+            )
+            .expect("tick")
+        };
+        let enforce = SolvencyGuard { mode: SolvencyMode::Enforce, tolerance_sat: 10_000, offline_reserve_sat: 0 };
+        let (d, old) = (deposit(48), deposit(49));
+        let zc = FakeZc::new();
+        let btc = SimBtc::new(20);
+        // One redeem waiting to be funded, and one older lock past its CLTV (15).
+        btc.add_confirmed(old.utxo.clone(), 10);
+        zc.set_escrow(old.eid, ASSET, VALUE, old.lock, 100_000, "open");
+        zc.push_block(vec![]);
+        let mut st = WatcherState::default();
+        st.funding.push(unfunded_intent(&d, 500));
+        st.pending.push(pending_redeem(&old, 10));
+
+        // Supply 1,000,000 against a wallet of 100,000 plus the 50,000 pending lock.
+        zc.minted.set(1_000_000);
+        btc.wallet_sat.set(Some(100_000));
+        let r = guarded(&mut st, &zc, &btc, &d.reserve, &enforce);
+        assert!(r.redeem_funding_paused);
+        assert!(
+            r.errors.iter().any(|e| e.contains("zBTC supply exceeds the reserve this watcher can see; redeem funding paused")),
+            "{:?}",
+            r.errors
+        );
+        assert_eq!(btc.broadcasts.get(), 0, "no redeem is funded");
+        assert_eq!(st.funding.len(), 1, "the intent is kept for a later tick");
+        assert_eq!(btc.refunds.get(), 1, "the refund of the expired lock still ran");
+
+        // Warn mode reports the same shortfall and funds.
+        let warn = SolvencyGuard { mode: SolvencyMode::Warn, ..enforce };
+        let mut st_warn = WatcherState::default();
+        st_warn.funding.push(unfunded_intent(&d, 500));
+        let btc_warn = SimBtc::new(20);
+        btc_warn.wallet_sat.set(Some(100_000));
+        let r = guarded(&mut st_warn, &zc, &btc_warn, &d.reserve, &warn);
+        assert!(!r.redeem_funding_paused);
+        assert!(r.solvency_warning.as_deref().is_some_and(|w| w.contains("warn only")), "{:?}", r.solvency_warning);
+        assert_eq!(btc_warn.broadcasts.get(), 1);
+
+        // Enforce with a balance that cannot be read: fail closed.
+        btc.wallet_sat.set(None);
+        let r = guarded(&mut st, &zc, &btc, &d.reserve, &enforce);
+        assert!(r.redeem_funding_paused);
+        assert_eq!(btc.broadcasts.get(), 0);
+
+        // The reserve is topped up to within the tolerance: funding resumes.
+        btc.wallet_sat.set(Some(1_000_000 - VALUE - 10_000));
+        let r = guarded(&mut st, &zc, &btc, &d.reserve, &enforce);
+        assert!(!r.redeem_funding_paused, "{:?}", r.errors);
+        assert!(r.solvency_warning.is_none());
+        assert_eq!(btc.broadcasts.get(), 1);
+    }
+
+    #[test]
+    fn accounted_reserve_counts_each_btc_once() {
+        let (a, b, c) = (deposit(50), deposit(51), deposit(52));
+        let tracked = |d: &Deposit, claimed: bool| TrackedDeposit {
+            escrow_id: hex::encode(d.eid),
+            proof_hex: String::new(),
+            deposit_block: String::new(),
+            value: VALUE,
+            btc_locktime: LOCKTIME,
+            hashlock: hex::encode(d.lock),
+            claimed,
+        };
+        // a: minted, not swept, both tracked and deferred (counted once). b: minted and
+        // swept (its BTC is in the wallet). c: not minted yet (no supply against it).
+        let mut st = WatcherState {
+            tracked: vec![tracked(&a, true), tracked(&b, true), tracked(&c, false)],
+            ..Default::default()
+        };
+        st.deferred.push(DeferredSweep { deposit: tracked(&a, true), preimage_hex: String::new(), first_seen_zc: 1 });
+        let swept: HashSet<[u8; 32]> = [b.eid].into_iter().collect();
+        assert_eq!(accounted_reserve_sat(&st, 1_000, 200, &swept), 1_000 + 200 + VALUE);
+        // A pending redeem and a broadcast funding count; an intent with no funding does not.
+        st.pending.push(pending_redeem(&b, 10));
+        let mut sent = unfunded_intent(&c, 500);
+        sent.funding = Some((c.utxo.outpoint.txid.to_string(), 0));
+        sent.funding_value_sat = Some(VALUE + 7);
+        st.funding = vec![sent, unfunded_intent(&a, 500)];
+        assert_eq!(accounted_reserve_sat(&st, 1_000, 200, &swept), 1_000 + 200 + VALUE + VALUE + VALUE + 7);
+
+        use SolvencyMode::*;
+        assert_eq!(solvency_mode_policy(Network::Bitcoin, None).unwrap(), Warn);
+        assert_eq!(solvency_mode_policy(Network::Regtest, None).unwrap(), Off);
+        assert_eq!(solvency_mode_policy(Network::Bitcoin, Some("off")).unwrap(), Off);
+        assert_eq!(solvency_mode_policy(Network::Signet, Some(" Enforce ")).unwrap(), Enforce);
+        assert!(solvency_mode_policy(Network::Bitcoin, Some("enforced")).is_err(), "a typo is refused");
     }
 
     #[test]

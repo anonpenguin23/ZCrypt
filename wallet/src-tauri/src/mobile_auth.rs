@@ -6,7 +6,10 @@
 //!
 //! * `pin.json`: the secret sealed under the PIN (same Argon2id cost as the keystore),
 //!   plus the failure counter and the lockout clock. Five wrong PINs start a 30 s lockout
-//!   that doubles each time. A 6-digit PIN has only a million values, so on iOS the
+//!   that doubles with every further miss, up to 24 hours. The file also remembers the
+//!   latest time it has seen, so setting the phone's clock back does not shorten a
+//!   lockout (setting it forward still does: see [`locked_for`]). A 6-digit PIN has
+//!   only a million values, so on iOS the
 //!   sealed secret is encrypted once more under a random key that lives in the Keychain
 //!   and never leaves this device: a copy of `pin.json` (a backup, a file dump) gives
 //!   nothing to test a guess against. The price is that a backup restored onto another
@@ -35,7 +38,9 @@ const PIN_FILE: &str = "pin.json";
 const BIO_FILE: &str = "bio.key"; // non-iOS fallback for the Keychain item
 const FREE_ATTEMPTS: u32 = 5;
 const FIRST_LOCKOUT_S: u64 = 30;
-const MAX_LOCKOUT_S: u64 = 60 * 60;
+const MAX_LOCKOUT_S: u64 = 24 * 60 * 60;
+/// A clock this far behind the latest time on record is an ordinary correction.
+const CLOCK_SLACK_S: u64 = 120;
 
 #[derive(Serialize, Deserialize)]
 struct PinFile {
@@ -48,6 +53,10 @@ struct PinFile {
     fails: u32,
     #[serde(default)]
     locked_until: u64, // unix seconds, 0 = not locked
+    /// The latest wall-clock time seen while wrong attempts are on record (unix seconds,
+    /// 0 = none). A clock that reads earlier than this was set back.
+    #[serde(default)]
+    last_seen: u64,
 }
 
 #[derive(Serialize)]
@@ -112,6 +121,7 @@ fn wrap_pin_file(f: &PinFile, key: &[u8; 32]) -> Option<PinFile> {
         wrap: Some(hex::encode(&nonce[..12])),
         fails: f.fails,
         locked_until: f.locked_until,
+        last_seen: f.last_seen,
     })
 }
 
@@ -151,7 +161,7 @@ fn new_device_secret() -> Zeroizing<String> {
 }
 
 fn seal_secret(pin: &str, secret: &str) -> PinFile {
-    PinFile { sealed: super::seal(pin, secret), wrap: None, fails: 0, locked_until: 0 }
+    PinFile { sealed: super::seal(pin, secret), wrap: None, fails: 0, locked_until: 0, last_seen: 0 }
 }
 
 /// Check the PIN against `pin.json`, applying and recording the lockout policy.
@@ -159,37 +169,81 @@ fn seal_secret(pin: &str, secret: &str) -> PinFile {
 /// attempts are serialized to keep the count exact.
 static PIN_ATTEMPT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The lockout a wrong PIN starts when it is miss number `fails`: none for the first
+/// four, then 30 s doubling with every further miss, up to 24 hours.
+fn lockout_secs(fails: u32) -> u64 {
+    if fails < FREE_ATTEMPTS {
+        return 0;
+    }
+    (FIRST_LOCKOUT_S << (fails - FREE_ATTEMPTS).min(20)).min(MAX_LOCKOUT_S)
+}
+
+/// Seconds before another PIN may be tried, at wall-clock time `t` (0 = now).
+///
+/// The only clock here is the phone's, and whoever holds the phone can set it. Setting
+/// it BACK is caught: the file keeps the latest time it has seen, and a clock behind
+/// that stays locked until it has caught up again, and then for the rest of the lockout.
+/// Setting it FORWARD past the lockout is not caught (the app has no clock the user
+/// cannot move), but it cannot be undone without being locked for the difference, and
+/// every further miss needs the clock moved on by the next, longer lockout.
+fn locked_for(f: &PinFile, t: u64) -> u64 {
+    if f.locked_until == 0 {
+        return 0;
+    }
+    let set_back = t.saturating_add(CLOCK_SLACK_S) < f.last_seen;
+    let until = if set_back { f.locked_until.max(f.last_seen) } else { f.locked_until };
+    until.saturating_sub(t)
+}
+
+/// Record that the file has seen time `t`. True if that moved the mark.
+fn note_time(f: &mut PinFile, t: u64) -> bool {
+    if t > f.last_seen {
+        f.last_seen = t;
+        return true;
+    }
+    false
+}
+
 fn open_with_pin(dir: &str, pin: &str) -> Result<Zeroizing<String>, String> {
+    open_with_pin_at(dir, pin, now())
+}
+
+fn open_with_pin_at(dir: &str, pin: &str, t: u64) -> Result<Zeroizing<String>, String> {
     let _one_at_a_time = PIN_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = read_pin_file(dir)?;
-    let t = now();
-    if f.locked_until > t {
-        return Err(format!("locked:{}", f.locked_until - t));
+    let wait = locked_for(&f, t);
+    if wait > 0 {
+        if note_time(&mut f, t) {
+            let _ = write_pin_file(dir, &f);
+        }
+        return Err(format!("locked:{wait}"));
     }
     let key = keychain::wrap_key(false)?;
     let sealed = pin_sealed(&f, key.as_ref())?;
     match unseal(pin, &sealed) {
         Some(secret) => {
-            if f.fails != 0 || f.locked_until != 0 {
+            if f.fails != 0 || f.locked_until != 0 || f.last_seen != 0 {
                 f.fails = 0;
                 f.locked_until = 0;
+                f.last_seen = 0;
                 let _ = write_pin_file(dir, &f);
             }
             Ok(secret)
         }
         None => {
             f.fails += 1;
-            if f.fails >= FREE_ATTEMPTS {
-                let doublings = (f.fails - FREE_ATTEMPTS).min(12);
-                let wait = (FIRST_LOCKOUT_S << doublings).min(MAX_LOCKOUT_S);
-                f.locked_until = t + wait;
+            // Counted from the latest time on record, so a clock that is behind it does
+            // not start the new lockout in the past.
+            note_time(&mut f, t);
+            let wait = lockout_secs(f.fails);
+            if wait > 0 {
+                f.locked_until = f.last_seen + wait;
             }
             let left = FREE_ATTEMPTS.saturating_sub(f.fails);
             write_pin_file(dir, &f)?;
-            if f.locked_until > t {
-                Err(format!("locked:{}", f.locked_until - t))
-            } else {
-                Err(format!("wrong:{left}"))
+            match locked_for(&f, t) {
+                0 => Err(format!("wrong:{left}")),
+                wait => Err(format!("locked:{wait}")),
             }
         }
     }
@@ -473,8 +527,14 @@ pub async fn mobile_auth_status(app: tauri::AppHandle, state: State<'_, AppState
     let dir = state.data_dir.lock().unwrap().clone();
     set_dir(&dir);
     let wallet = keystore_path(&dir).exists();
-    let pin = read_pin_file(&dir).ok();
-    let locked_for_s = pin.as_ref().map(|f| f.locked_until.saturating_sub(now())).unwrap_or(0);
+    let mut pin = read_pin_file(&dir).ok();
+    let t = now();
+    let locked_for_s = pin.as_ref().map(|f| locked_for(f, t)).unwrap_or(0);
+    // While wrong attempts are on record, each launch moves the latest-seen time on.
+    if let Some(f) = pin.as_mut().filter(|f| f.fails > 0 && t > f.last_seen.saturating_add(60)) {
+        note_time(f, t);
+        let _ = write_pin_file(&dir, f);
+    }
     let (biometry_available, biometry_type) = biometry(&app);
     // A PIN file from before the device key existed is put under it on this launch.
     if let Some(f) = pin.as_ref().filter(|f| f.wrap.is_none()) {
@@ -545,7 +605,8 @@ pub async fn mobile_unlock(pin: Option<String>, app: tauri::AppHandle, state: St
 }
 
 /// Confirm the owner is present before a payment leaves the wallet. Same inputs and
-/// errors as `mobile_unlock`; the wallet must already be open.
+/// errors as `mobile_unlock`; the wallet must already be open. On success the backend
+/// holds a one-time confirmation, good for about a minute, for the next payment command.
 #[tauri::command]
 pub async fn mobile_confirm(pin: Option<String>, app: tauri::AppHandle, state: State<'_, AppState>) -> R<bool> {
     if state.wallet.lock().unwrap().is_none() {
@@ -553,6 +614,9 @@ pub async fn mobile_confirm(pin: Option<String>, app: tauri::AppHandle, state: S
     }
     let dir = state.data_dir.lock().unwrap().clone();
     authenticate(app, &dir, pin, "Confirm this payment").await?;
+    // The answer the screen gets is not what lets a payment through: this grant is, and
+    // the next payment command uses it up (`session::admit`).
+    super::session::CONFIRMED.give(std::time::Instant::now());
     ok(true)
 }
 
@@ -681,6 +745,58 @@ mod tests {
         assert!(open_with_pin(&dir, "000000").unwrap_err().starts_with("locked:"));
         assert!(open_with_pin(&dir, "123456").unwrap_err().starts_with("locked:"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lockouts_double_from_thirty_seconds_to_a_day() {
+        assert_eq!(lockout_secs(FREE_ATTEMPTS - 1), 0);
+        assert_eq!(lockout_secs(FREE_ATTEMPTS), 30);
+        assert_eq!(lockout_secs(FREE_ATTEMPTS + 1), 60);
+        assert_eq!(lockout_secs(FREE_ATTEMPTS + 7), 3_840, "past the old one-hour cap");
+        assert_eq!(lockout_secs(FREE_ATTEMPTS + 11), 61_440);
+        assert_eq!(lockout_secs(FREE_ATTEMPTS + 12), MAX_LOCKOUT_S);
+        assert_eq!(lockout_secs(u32::MAX), MAX_LOCKOUT_S);
+    }
+
+    #[test]
+    fn a_clock_set_back_stays_locked_and_a_clock_set_forward_cannot_come_back() {
+        let tmp = std::env::temp_dir().join(format!("zc-pin-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir = tmp.to_string_lossy().to_string();
+        write_pin_file(&dir, &seal_secret("123456", "s3cret")).unwrap();
+        let t0 = 1_800_000_000u64;
+        for _ in 1..FREE_ATTEMPTS {
+            assert!(open_with_pin_at(&dir, "000000", t0).unwrap_err().starts_with("wrong:"));
+        }
+        assert_eq!(open_with_pin_at(&dir, "000000", t0).unwrap_err(), "locked:30");
+        // Set back a day: still locked, for the day and the 30 s.
+        assert_eq!(open_with_pin_at(&dir, "123456", t0 - 86_400).unwrap_err(), format!("locked:{}", 86_400 + 30));
+        // Set forward an hour: the lockout is over on this clock, and a miss starts the next one.
+        assert_eq!(open_with_pin_at(&dir, "000000", t0 + 3_600).unwrap_err(), "locked:60");
+        // Back to the real time: locked until the clock reaches where it has already been.
+        assert_eq!(open_with_pin_at(&dir, "123456", t0 + 40).unwrap_err(), format!("locked:{}", 3_600 + 60 - 40));
+        assert_eq!(locked_for(&read_pin_file(&dir).unwrap(), t0 + 40), 3_600 + 60 - 40);
+        // A correction of a minute or two is not treated as tampering.
+        let mut f = read_pin_file(&dir).unwrap();
+        f.locked_until = t0;
+        f.last_seen = t0 + 3_600;
+        assert_eq!(locked_for(&f, t0 + 3_600 - CLOCK_SLACK_S), 0);
+        assert!(locked_for(&f, t0 + 3_600 - CLOCK_SLACK_S - 1) > 0);
+        // Once the clock has caught up and the lockout has run, the right PIN opens it
+        // and the record is wiped.
+        assert_eq!(open_with_pin_at(&dir, "123456", t0 + 3_600 + 61).unwrap().as_str(), "s3cret");
+        let f = read_pin_file(&dir).unwrap();
+        assert_eq!((f.fails, f.locked_until, f.last_seen), (0, 0, 0));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_pin_file_from_before_the_time_mark_still_reads() {
+        let old = r#"{"sealed":{"salt":"00","nonce":"00","ct":"00"},"fails":6,"locked_until":1800000060}"#;
+        let f: PinFile = serde_json::from_str(old).unwrap();
+        assert_eq!(f.last_seen, 0);
+        assert_eq!(locked_for(&f, 1_800_000_000), 60);
+        assert_eq!(locked_for(&f, 1_800_000_060), 0);
     }
 
     #[test]

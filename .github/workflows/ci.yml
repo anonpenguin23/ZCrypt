@@ -118,8 +118,24 @@ jobs:
       - name: Show toolchain
         working-directory: impl
         run: rustup show
+      # The zUSDT bridge tests drive a local Ethereum node and check the checked-in contract
+      # bytecode against its sources. Both tools are fetched by exact version and checksum.
+      - name: anvil + solc (zUSDT bridge tests)
+        if: matrix.shard.key == 'bridge'
+        run: |
+          curl -fsSL -o /tmp/foundry.tgz https://github.com/foundry-rs/foundry/releases/download/v1.10.0/foundry_v1.10.0_linux_amd64.tar.gz
+          echo "90729233bd9a683b872783ae2e3217fb56876fa2a3c37185f13e39dca8525041  /tmp/foundry.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/foundry.tgz -C /usr/local/bin anvil
+          curl -fsSL -o /tmp/solc "https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.29+commit.ab55807c"
+          echo "18d418a40dc04d17656b1b5c8a7b35cfbab8942b51f38d005d5b59e8aa6637e0  /tmp/solc" | sha256sum -c -
+          sudo install -m 0755 /tmp/solc /usr/local/bin/solc
+          anvil --version && solc --version
       - name: ${{ matrix.shard.name }}
         working-directory: impl
+        env:
+          # With the tools installed above, a bridge test that cannot find them fails
+          # instead of passing as skipped.
+          ZCRYPT_REQUIRE_ANVIL: ${{ matrix.shard.key == 'bridge' && '1' || '' }}
         run: ${{ matrix.shard.cmd }}
 
   clippy:
@@ -355,6 +371,16 @@ jobs:
         working-directory: impl
         run: rustup show
       # Docker + docker compose + python3 + curl are preinstalled on ubuntu-latest.
+      # The zUSDT bridge driver runs a local Ethereum node. Same pinned build as the test shard.
+      - name: anvil + cast (zUSDT bridge driver and launch rehearsal)
+        if: steps.prior.outputs.skip != 'true'
+        run: |
+          curl -fsSL -o /tmp/foundry.tgz https://github.com/foundry-rs/foundry/releases/download/v1.10.0/foundry_v1.10.0_linux_amd64.tar.gz
+          echo "90729233bd9a683b872783ae2e3217fb56876fa2a3c37185f13e39dca8525041  /tmp/foundry.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/foundry.tgz -C /usr/local/bin anvil cast
+          anvil --version && cast --version
       - name: Full live e2e (fresh 3-node net -> all drivers -> teardown)
         if: steps.prior.outputs.skip != 'true'
+        env:
+          ZCRYPT_REQUIRE_ANVIL: "1"
         run: KEEP=0 ./chain/e2e/run-all.sh

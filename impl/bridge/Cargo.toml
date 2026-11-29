@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-bitcoin = { version = "0.32", features = ["rand-std"] }
+bitcoin = { version = "0.32", features = ["rand-std", "secp-recovery"] }   # recovery: the USDT vault checks sidecar signatures with ecrecover
 bip39 = { version = "2", features = ["zeroize"] }   # wipe mnemonics on drop
 rand = { workspace = true }
 bitcoincore-rpc = "0.19"
@@ -15,8 +15,9 @@ base64 = "0.22"
 hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 sha2 = { workspace = true }
+sha3 = { workspace = true }                      # keccak, for Ethereum addresses and digests
 zcrypt-core = { path = "../core", default-features = false }
 zcrypt-shield = { path = "../shield" }
 url = "2"                                        # strict loopback detection for the Tor bypass

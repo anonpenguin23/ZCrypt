@@ -1574,3 +1574,68 @@
   text-align: left;
   user-select: all;
 }
+
+/* ---------- deposit from Ethereum ---------- */
+.m-rx-dock.three {
+  width: 100%;
+  gap: 8px;
+}
+.m-rx-dock.three .m-rx-tile {
+  width: auto;
+  flex: 1;
+  min-width: 0;
+  padding: 14px 4px 12px;
+}
+.m-rx-dock.three .m-rx-name {
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+.m-rx-glyph.d {
+  background: rgba(61, 220, 151, 0.16);
+  color: #7cf0bd;
+  border: 1px solid rgba(61, 220, 151, 0.5);
+}
+.m-dep-wait {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 36px 0;
+  color: var(--text-2);
+  font-size: 14px;
+}
+.m-qrfull-note {
+  max-width: 300px;
+  margin: 0 auto 4px;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.4;
+  color: #333;
+}
+.m-qrfull-note b {
+  color: #000;
+}
+.m-dep-facts {
+  margin-top: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.m-dep-facts > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  font-size: 15px;
+}
+.m-dep-facts > div + div {
+  border-top: 1px solid var(--line);
+}
+.m-dep-facts span {
+  color: var(--text-2);
+}
+.m-dep-facts b {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}

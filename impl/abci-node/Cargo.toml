@@ -21,5 +21,5 @@ serde_json.workspace = true
 hex.workspace = true
 tendermint-abci = "0.40.4"
 tendermint-proto = "0.40"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 sha2.workspace = true

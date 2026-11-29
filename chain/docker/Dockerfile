@@ -33,7 +33,8 @@ RUN cd /build/impl && \
       cargo build --locked --release -p zcrypt-abci-node; \
     fi && \
     cargo build --locked --release -p zcrypt-explorer && \
-    cargo build --locked --release -p zcrypt-bridge --bin bridge_watcher --bin bond_validator --bin zcrypt_sale
+    cargo build --locked --release -p zcrypt-bridge --bin bridge_watcher --bin bond_validator --bin zcrypt_sale \
+      --bin usdt_sidecar --bin usdt_admin
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
@@ -48,6 +49,9 @@ COPY --from=build /build/impl/target/release/bridge_watcher /usr/local/bin/bridg
 COPY --from=build /build/impl/target/release/bond_validator /usr/local/bin/bond_validator
 # The sale desk ("send Bitcoin, get ZCRYPT"; chain/SALE-DESK.md), profile `sale`.
 COPY --from=build /build/impl/target/release/zcrypt_sale /usr/local/bin/zcrypt_sale
+# The zUSDT bridge sidecar and its operator tool (impl/bridge/USDT.md, chain/usdt-sidecar/).
+COPY --from=build /build/impl/target/release/usdt_sidecar /usr/local/bin/usdt_sidecar
+COPY --from=build /build/impl/target/release/usdt_admin /usr/local/bin/usdt_admin
 ENV ABCI_PORT=26658
 ENV EXPLORER_PORT=8080
 # Consensus state lives on the /data volume (RocksDB dir + periodic postcard backup).

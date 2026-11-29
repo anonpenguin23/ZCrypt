@@ -1,0 +1,9 @@
+# Front door for a server that runs a sidecar and has no Caddy yet (profile `edge` in
+# docker-compose.yml). TLS is automatic once USDT_DOMAIN resolves to this machine and ports
+# 80 and 443 are open.
+{
+	# The rate_limit directive comes from mholt/caddy-ratelimit (../docker/Dockerfile.caddy).
+	order rate_limit before basicauth
+}
+
+import /etc/caddy/usdt.caddy

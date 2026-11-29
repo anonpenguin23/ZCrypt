@@ -52,10 +52,13 @@ const DATA: Record<string, unknown> = {
   held_assets: [
     { asset_id: "0", ticker: "ZCRYPT", decimals: 6, balance: 1_234_567_890 },
     { asset_id: ZBTC, ticker: "zBTC", decimals: 8, balance: 2_500_000, unbacked: new URLSearchParams(location.search).has("unbacked") ? 1_000_000 : 0 },
+    { asset_id: "77", ticker: "zUSDT", decimals: 6, balance: 346_000_000 },
   ],
   whitelisted_assets: ["zBTC", "zETH", "zSOL", "zBNB", "zTON", "zDAI", "zUSDT", "zGOLD"],
   scan_onchain: 0,
-  wallet_health: { save_error: null, pending_secrets: 0, pending_deposits: 0, pending_redeems: 0 },
+  wallet_health: { save_error: null, pending_secrets: 0, pending_deposits: 0, pending_redeems: 0, reward_notice: null },
+  note_activity: true,
+  app_visibility: false,
   list_pending_secrets: [],
   btc_wallet_info: { connected: true, balance: 0.0153, deposit_address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq" },
   btc_deposit_address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
@@ -85,6 +88,9 @@ const DATA: Record<string, unknown> = {
     tor_enabled: false,
     tor_proxy: "127.0.0.1:9050",
     broadcast_jitter: true,
+    sale_url: "https://buy.zcrypt.network",
+    auto_lock_minutes: 10,
+    auto_first_claim: true,
   },
   save_settings: null,
   node_status: { connected: true, height: 227_512, app: "zcrypt-registry", version: "2.0.0", error: "" },
@@ -100,10 +106,9 @@ const DATA: Record<string, unknown> = {
   my_delegations: [],
   get_claimable: { ready: 0, accruing: 0, accruing_keys: 0 },
   claimable_fees: [],
-  claim_rewards: { claimed: 0, coins: 0 },
+  claim_rewards: { claimed: 0, coins: 0, warning: "" },
   validator_identity: {
     pubkey_hex: "f957727d5d1db6206f074f0149930f94bf2d4122cb9ed54f6456056d52a51e38",
-    env_line: "VALIDATOR_KEY=eyJub3QtYS1yZWFsLWtleS1wcmV2aWV3LW9ubHk",
     bonded: false,
     stake: 0,
     commission_pct: 0,
@@ -114,6 +119,7 @@ const DATA: Record<string, unknown> = {
     delegated: "0",
     delegation_count: 0,
   },
+  validator_node_key: "VALIDATOR_KEY=eyJub3QtYS1yZWFsLWtleS1wcmV2aWV3LW9ubHk",
   address_kind: "normal",
   estimate_btc_send: { amount_sats: 500_000, fee_sats: 1_118, fee_rate_sat_vb: 7.3, inputs: 2 },
   btc_max_send: { amount_sats: 1_528_882, fee_sats: 1_118, fee_rate_sat_vb: 7.3, inputs: 2 },
@@ -121,6 +127,10 @@ const DATA: Record<string, unknown> = {
 
 // The sale desk ("send Bitcoin, get ZCRYPT"): an order advances waiting -> seen -> paid on
 // successive polls so the Buy screen's whole life can be viewed.
+let usdtBalance = 346_000_000;
+let usdcBalance = 59_000_000;
+let usdtPolls = 0;
+const usdtRedeemList: { index: number; amount: number; receive: number; to: string; status: string; note: string; escrow: string; timeout_height: number; started_at: number; done: boolean; ticker: string; symbol: string; decimals: number }[] = [];
 const SALE_QUOTE = { price_sats: 619, min_sats: 20_000, max_sats: 100_000_000, stock_atomic: 184_250_000_000, min_conf: 1, network: "bitcoin", ttl_secs: 86_400, btc_usd: 80_815 };
 const saleOrders: Record<string, { sats: number; polls: number; created: number }> = {};
 function saleView(id: string) {
@@ -264,6 +274,41 @@ export function installMock() {
       if (cmd === "plugin:barcode-scanner|cancel") return null;
       if (cmd.startsWith("plugin:")) return 1; // event listen/unlisten ids
       console.log("[mock]", cmd, args ?? "");
+      if (cmd === "usdt_info") {
+        const none = { available: false, reason: "USDT is not available on this network", tokens: [], ticker: "", symbol: "", decimals: 6, asset_id: "", min_amount: 0, mint_fee: 0, redeem_fee: 0, balance: 0 };
+        if (new URLSearchParams(window.location.search).get("usdt") === "off") return { success: true, data: none } satisfies Resp;
+        const tokens = [{ ticker: "zUSDT", symbol: "USDT" }, { ticker: "zUSDC", symbol: "USDC" }];
+        const usdc = String(args?.token ?? "") === "zUSDC";
+        return { success: true, data: { available: true, reason: "", tokens, ticker: usdc ? "zUSDC" : "zUSDT", symbol: usdc ? "USDC" : "USDT", decimals: 6, asset_id: usdc ? "78" : "77", min_amount: 5_000_000, mint_fee: usdc ? 1_000_000 : 2_000_000, redeem_fee: usdc ? 2_000_000 : 3_000_000, balance: usdc ? usdcBalance : usdtBalance } } satisfies Resp;
+      }
+      if (cmd === "usdt_deposit_address") {
+        usdtPolls += 1;
+        return { success: true, data: { address: "0x7a3F0c91E2b84d5A6C1e9B0f4D2a8E63c5B17F90", watching: 3, sidecars: 3, deposits: [
+          { tx: "aa".repeat(32), log_index: 0, ticker: "zUSDT", symbol: "USDT", value: 250_000_000, block: 21_000_000, status: "minted", note: "" },
+          // Walks through the stages as the screen polls: seen on Ethereum, minting, arrived.
+          { tx: "bb".repeat(32), log_index: 3, ticker: "zUSDT", symbol: "USDT", value: 100_000_000, block: 21_000_400, status: usdtPolls > 4 ? "minted" : usdtPolls > 2 ? "seen" : "confirming", note: "", eta_secs: Math.max(0, 600 - usdtPolls * 240) },
+          { tx: "cc".repeat(32), log_index: 2, ticker: "zUSDT", symbol: "USDT", value: 3_000_000, block: 21_000_500, status: "too_small", note: "", eta_secs: 0 },
+          { tx: "dd".repeat(32), log_index: 1, ticker: "zUSDC", symbol: "USDC", value: 60_000_000, block: 21_000_900, status: "minted", note: "" },
+        ] } } satisfies Resp;
+      }
+      if (cmd === "usdt_redeem") {
+        const base = Math.round(parseFloat(String(args?.amount ?? "0")) * 1e6);
+        const usdc = String(args?.token ?? "") === "zUSDC";
+        if (usdc) usdcBalance -= base;
+        else usdtBalance -= base;
+        const r = { index: usdtRedeemList.length + 1, amount: base, receive: base - (usdc ? 2_000_000 : 3_000_000), to: String(args?.to ?? ""), status: "waiting", note: "", escrow: "cc".repeat(32), timeout_height: 1_286_400, started_at: Math.floor(Date.now() / 1000), done: false, ticker: usdc ? "zUSDC" : "zUSDT", symbol: usdc ? "USDC" : "USDT", decimals: 6 };
+        usdtRedeemList.unshift(r);
+        return { success: true, data: r } satisfies Resp;
+      }
+      if (cmd === "usdt_redeems") return { success: true, data: usdtRedeemList } satisfies Resp;
+      if (cmd === "usdt_redeem_progress") {
+        const next: Record<string, string> = { waiting: "locked", locked: "collecting", collecting: "paid" };
+        for (const r of usdtRedeemList) {
+          if (next[r.status]) r.status = next[r.status];
+          r.done = r.status === "paid";
+        }
+        return { success: true, data: usdtRedeemList } satisfies Resp;
+      }
       if (cmd === "buy_quote") return { success: true, data: SALE_QUOTE } satisfies Resp;
       if (cmd === "buy_order") {
         const id = Math.random().toString(16).slice(2).padEnd(32, "0").slice(0, 32);
@@ -282,6 +327,11 @@ export function installMock() {
         return { success: true, data: true } satisfies Resp;
       }
       if (cmd === "validator_identity") return { success: true, data: mockIdentity() } satisfies Resp;
+      if (cmd === "validator_node_key") {
+        // Any password of 8 characters or more opens it in the preview.
+        if (String(args?.password ?? "").length < 8) return { success: false, error: "wrong password" } satisfies Resp;
+        return { success: true, data: DATA.validator_node_key } satisfies Resp;
+      }
       if (cmd === "my_delegations") return { success: true, data: mockDelegations() } satisfies Resp;
       if (cmd === "my_unbonding") return { success: true, data: rewardsUnbonding } satisfies Resp;
       if (cmd === "get_claimable") return { success: true, data: mockClaimable() } satisfies Resp;
@@ -310,7 +360,7 @@ export function installMock() {
         rewardsClaimed = true;
         const now = Date.now() / 1000;
         rewardsUnbonding = rewardsUnbonding.filter((u) => Number(u.release_time) > now);
-        return { success: true, data: { claimed: c.ready, coins: c.ready > 0 ? 1 : 0 } } satisfies Resp;
+        return { success: true, data: { claimed: c.ready, coins: c.ready > 0 ? 1 : 0, warning: "" } } satisfies Resp;
       }
       if (cmd === "index_job") {
         advanceIndex();
@@ -323,7 +373,15 @@ export function installMock() {
         return { success: true, data: { ...indexJob } } satisfies Resp;
       }
       if (cmd === "wallet_health") {
-        return { success: true, data: { save_error: null, pending_secrets: pendingSecrets.length, pending_deposits: 0, pending_redeems: 0 } } satisfies Resp;
+        // `?rewards=auto` or `?rewards=held`: the automatic first claim's status line.
+        const rq = rewardsQuery();
+        const reward_notice =
+          rq === "auto"
+            ? { text: "Claimed 1.250000 ZCRYPT of staking rewards automatically (first claim on a new reward key).", warn: false }
+            : rq === "held"
+              ? { text: "Claim NOT sent: a coin this claim would create is already on the chain, so claiming now would destroy the 37.000000 ZCRYPT waiting on this reward key instead of paying it out. The balance is still on the ledger. Do not claim it until the wallet says it is safe; report this to the project.", warn: true }
+              : null;
+        return { success: true, data: { save_error: null, pending_secrets: pendingSecrets.length, pending_deposits: 0, pending_redeems: 0, reward_notice } } satisfies Resp;
       }
       if (cmd === "list_pending_secrets") return { success: true, data: pendingSecrets } satisfies Resp;
       if (cmd === "dismiss_pending_secret") {

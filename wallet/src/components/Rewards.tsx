@@ -17,7 +17,6 @@ type FeeYield = { asset_id: string; ticker: string; decimals: number; amount: st
 type Unbonding = { stake: string; release_time: string };
 type ValidatorIdentity = {
   pubkey_hex: string;
-  env_line: string;
   bonded: boolean;
   stake: number;
   commission_pct: number;
@@ -123,6 +122,12 @@ export default function Rewards({
   const [identLoaded, setIdentLoaded] = useState(false);
   const [nodeReady, setNodeReady] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
+  // The node setup line is the validator's signing key. It is fetched only when asked
+  // for, behind the password, and held only while it is on screen.
+  const [nodeKey, setNodeKey] = useState("");
+  const [keyAsk, setKeyAsk] = useState(false);
+  const [keyPw, setKeyPw] = useState("");
+  const [keyErr, setKeyErr] = useState("");
   const [stake, setStake] = useState("10000");
   const [commissionPct, setCommissionPct] = useState("10");
   const [bonding, setBonding] = useState(false);
@@ -229,8 +234,9 @@ export default function Rewards({
     setErr("");
     setBusy(true);
     try {
-      const r = await call<{ claimed: number; coins: number }>("claim_rewards");
+      const r = await call<{ claimed: number; coins: number; warning?: string }>("claim_rewards");
       onClaimed(r.claimed);
+      if (r.warning) setErr(r.warning);
       await loadBalances();
       await refreshPositions();
     } catch (e) {
@@ -258,10 +264,39 @@ export default function Rewards({
     }
   }
 
-  async function copyNodeKey() {
-    if (!ident) return;
+  const hideNodeKey = useCallback(() => {
+    setNodeKey("");
+    setKeyAsk(false);
+    setKeyPw("");
+    setKeyErr("");
+  }, []);
+
+  // Leaving the tab hides the key, and so does a minute on screen.
+  useEffect(() => {
+    if (!active) hideNodeKey();
+  }, [active, hideNodeKey]);
+  useEffect(() => {
+    if (!nodeKey) return;
+    const t = setTimeout(hideNodeKey, 60_000);
+    return () => clearTimeout(t);
+  }, [nodeKey, hideNodeKey]);
+
+  async function revealNodeKey() {
+    setKeyErr("");
     try {
-      await copySensitive(ident.env_line);
+      const line = await call<string>("validator_node_key", { password: keyPw });
+      setKeyPw("");
+      setKeyAsk(false);
+      setNodeKey(line);
+    } catch (e) {
+      setKeyErr(/wrong password/i.test(String(e)) ? "Wrong password." : String(e));
+    }
+  }
+
+  async function copyNodeKey() {
+    if (!nodeKey) return;
+    try {
+      await copySensitive(nodeKey);
       setCopiedKey(true);
       setTimeout(() => setCopiedKey(false), 2500);
     } catch {
@@ -518,7 +553,7 @@ export default function Rewards({
   }
 
   function setupBoard() {
-    const keyPreview = ident ? `${ident.env_line.slice(0, 28)}…` : "";
+    const keyPreview = nodeKey ? `${nodeKey.slice(0, 28)}…` : "VALIDATOR_KEY=…";
     return (
       <div className="rewards-setup">
         <div className="bg l" />
@@ -545,8 +580,30 @@ export default function Rewards({
         <div className="c l r5">
           <div className="rewards-keyline">
             <span>{keyPreview}</span>
-            <button className="copy-btn" type="button" onClick={copyNodeKey}>{copiedKey ? "Copied" : "Copy"}</button>
+            {nodeKey ? (
+              <>
+                <button className="copy-btn" type="button" onClick={copyNodeKey}>{copiedKey ? "Copied" : "Copy"}</button>
+                <button className="copy-btn" type="button" onClick={hideNodeKey}>Hide</button>
+              </>
+            ) : (
+              <button className="copy-btn" type="button" disabled={!ident || keyAsk} onClick={() => setKeyAsk(true)}>Show</button>
+            )}
           </div>
+          {keyAsk && !nodeKey && (
+            <form
+              className="rewards-keyask"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void revealNodeKey();
+              }}
+            >
+              <input type="password" value={keyPw} onChange={(e) => setKeyPw(e.target.value)} placeholder="Wallet password" aria-label="Wallet password" autoFocus />
+              <button className="copy-btn" type="submit" disabled={!keyPw}>Unlock</button>
+              <button className="copy-btn" type="button" onClick={hideNodeKey}>Cancel</button>
+            </form>
+          )}
+          {keyErr && <div className="msg err">{keyErr}</div>}
+          {nodeKey && <p className="rewards-d">This line is your validator's signing key. Anyone who has it can sign as you. It hides after a minute.</p>}
         </div>
         <div className="c r r5">
           {vals.length === 0 ? (

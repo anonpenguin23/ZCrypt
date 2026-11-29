@@ -35,7 +35,8 @@ say "0/7  Build the RPC test drivers (release)"
     --bin swap_demo --bin swap_pool_demo --bin fee_flow_3node \
     --bin public_roundtrip_e2e --bin public_bridge_adversarial --bin watcher_daemon_e2e \
     --bin spv_guards_3node --bin rotate_reserve --bin rotate_reserve_3node \
-    --bin audit_fixes_3node --bin stranded_value_3node )
+    --bin audit_fixes_3node --bin stranded_value_3node \
+    --bin usdt_bridge_3node --bin usdt_sidecar --bin usdt_admin )
 WALLET_DIR="$(cd "$CHAIN_DIR/../wallet/src-tauri" && pwd)"
 say "0b/7 Build the WALLET backend test (release, tauri mock app)"
 ( cd "$WALLET_DIR" && cargo test --release --locked --features devnet --no-run )
@@ -104,6 +105,16 @@ ZC_URL="$N0" BTC_URL="$BTC" "$BIN/audit_fixes_3node"
 say "8c3/9 NEVER STRANDED: single-coin native ZCRYPT sends (one proof, in-proof gas), a zero-ZCRYPT wallet swapping INTO ZCRYPT on a sponsored gas-free lock, and the adversarial shapes consensus must refuse"
 ZC_URL="$N0" "$BIN/stranded_value_3node"
 
+say "8c4/9 zUSDT bridge: three sidecar processes, a local Ethereum node, deposits, redeems, attacks, vault upgrade, admin handover, halt"
+# With ZCRYPT_ETH_FORK_URL set this runs against Tether's real contract on a mainnet fork
+# (chain/e2e/run-usdt.sh does that, and binds the foundation key set in genesis too).
+if command -v anvil >/dev/null 2>&1; then
+  ZC_URL="$N0" "$BIN/usdt_bridge_3node"
+else
+  echo "  SKIPPED: anvil (Foundry) is not installed"
+  [ -z "${ZCRYPT_REQUIRE_ANVIL:-}" ] || { echo "FAIL: ZCRYPT_REQUIRE_ANVIL is set"; exit 1; }
+fi
+
 say "8d/9 WALLET backend (every tauri command) against the live chain: payments, receipts, staking, bridge, session, swap, assets, exports"
 ( cd "$WALLET_DIR" && ZC_E2E_URL="$N0" BTC_URL="$BTC" VALIDATOR_SEED_HEX="$VSEED" \
     cargo test --release --locked --features devnet live_3node -- --nocapture --test-threads=1 2>&1 | grep -vE '^\s*(Running|Compiling|Finished)' )
@@ -151,6 +162,16 @@ if [ -n "$a0" ] && [ "$a0" = "$a1" ] && [ "$a1" = "$a2" ]; then
   echo "  PASS: node0=node1=node2=$a0"
 else
   echo "  FAIL: $a0 / $a1 / $a2"; exit 1
+fi
+
+say "10  zUSDT LAUNCH REHEARSAL: the operator's launch.sh and usdt_admin, step by step, on a network of its own"
+# The rehearsal starts a fresh network (zUSDT is a reserved name, bound in genesis), so it
+# runs last, after everything above has been checked on the first one.
+if command -v anvil >/dev/null 2>&1 && command -v cast >/dev/null 2>&1; then
+  KEEP=1 "$HERE/run-usdt-launch.sh"
+else
+  echo "  SKIPPED: anvil and cast (Foundry) are not installed"
+  [ -z "${ZCRYPT_REQUIRE_ANVIL:-}" ] || { echo "FAIL: ZCRYPT_REQUIRE_ANVIL is set"; exit 1; }
 fi
 
 if [ "${KEEP:-1}" = "0" ]; then say "Tearing down"; $COMPOSE down -v >/dev/null 2>&1 || true

@@ -1,0 +1,111 @@
+# One token bridge sidecar. Three operators each run one of these, on their own machines,
+# next to a ZCrypt node and an Ethereum node they run themselves. One sidecar serves every
+# token the vault carries (USDT first): a token is switched on at the vault by two of the
+# three operators, and the sidecar picks it up with no new setting and no restart.
+# See impl/bridge/USDT.md.
+#
+# The files in ./secrets and ./.env for each server are written by ./launch.sh (run on the
+# coordinator's machine). On the server:
+#
+#   chown -R 10001:10001 secrets && chmod 400 secrets/*
+#   docker compose up -d --build
+#
+# The sidecar joins the Docker network of the ZCrypt node on the same server (NODE_NETWORK)
+# and reaches it there. It listens on 127.0.0.1:8790 and must be reached through a front
+# door with HTTPS and a rate limit: with COMPOSE_PROFILES=edge this file starts one (Caddy,
+# on ports 80 and 443). On the foundation server, which already runs Caddy, leave the
+# profile off and set USDT_DOMAIN and USDT_PEER_IPS in chain/.env instead.
+services:
+  usdt-sidecar:
+    build:
+      context: ../..
+      dockerfile: chain/docker/Dockerfile
+    container_name: zcrypt-usdt-sidecar
+    restart: unless-stopped
+    command: ["usdt_sidecar"]
+    secrets: [mint_seed, vault_key, relayer_key, gas_phrase]
+    environment:
+      ZC_URL: ${ZC_URL:-http://validator-cometbft:26657}
+      ZCRYPT_CHAIN_ID: ${CHAIN_ID:-zcrypt-1}
+      ETH_URL: ${ETH_URL:?an Ethereum node RPC you run}
+      ETH_WITNESS_URLS: ${ETH_WITNESS_URLS:-}
+      # Each for one case only (see .env.example): a node of the operator's own over plain
+      # http on a private network, and a rehearsal with a single Ethereum view.
+      USDT_ALLOW_PLAIN_HTTP_ETH: ${USDT_ALLOW_PLAIN_HTTP_ETH:-}
+      USDT_ALLOW_NO_WITNESS: ${USDT_ALLOW_NO_WITNESS:-}
+      ETH_CHAIN_ID: ${ETH_CHAIN_ID:-1}
+      # The vault rules this sidecar accepts. It halts when the vault runs others.
+      USDT_VAULT_RULES: ${USDT_VAULT_RULES:-}
+      USDT_VAULT_RULES_CODE: ${USDT_VAULT_RULES_CODE:-}
+      # The oldest latest block the ZCrypt node may report and still be believed.
+      USDT_ZC_MAX_LAG_SECS: ${USDT_ZC_MAX_LAG_SECS:-60}
+      # Deposit addresses: the most watched, the most new ones per hour, and how long one
+      # that was never paid to stays without a wallet asking for it again.
+      USDT_MAX_REGISTRATIONS: ${USDT_MAX_REGISTRATIONS:-100000}
+      USDT_REGISTER_PER_WINDOW: ${USDT_REGISTER_PER_WINDOW:-2000}
+      USDT_REGISTRATION_TTL_SECS: ${USDT_REGISTRATION_TTL_SECS:-2592000}
+      USDT_FACTORY: ${USDT_FACTORY:?the deposit factory address}
+      USDT_VAULT: ${USDT_VAULT:?the vault address}
+      USDT_PEERS: ${USDT_PEERS:?the other two sidecars, comma separated}
+      USDT_MINT_THRESHOLD: ${USDT_MINT_THRESHOLD:-2}
+      USDT_MINT_SEED_FILE: /run/secrets/mint_seed
+      USDT_VAULT_KEY_FILE: /run/secrets/vault_key
+      USDT_RELAYER_KEY_FILE: /run/secrets/relayer_key
+      USDT_GAS_PHRASE_FILE: /run/secrets/gas_phrase
+      USDT_LISTEN: 0.0.0.0:8790
+      USDT_STATE: /data/usdt-sidecar-state.json
+      # Every sidecar must use the same number here, or they will not sign for each other.
+      # Each token's smallest amount and fees are not settings: they are on the vault.
+      USDT_PAYOUT_WINDOW_SECS: ${USDT_PAYOUT_WINDOW_SECS:-21600}
+      USDT_ETH_START_BLOCK: ${USDT_ETH_START_BLOCK:-}
+      USDT_ZC_START: ${USDT_ZC_START:-0}
+    ports:
+      - "127.0.0.1:8790:8790"
+    volumes:
+      - usdt-data:/data
+    networks: [node]
+
+  # The front door (HTTPS, rate limit, signing endpoints for the other sidecars only).
+  usdt-edge:
+    profiles: [edge]
+    build:
+      context: ../docker
+      dockerfile: Dockerfile.caddy
+    container_name: zcrypt-usdt-edge
+    restart: unless-stopped
+    depends_on: [usdt-sidecar]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      USDT_DOMAIN: ${USDT_DOMAIN:-usdt.localhost}
+      USDT_PEER_IPS: ${USDT_PEER_IPS:-127.0.0.1}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./usdt.caddy:/etc/caddy/usdt.caddy:ro
+      - usdt-edge-data:/data
+      - usdt-edge-config:/config
+    networks: [node]
+
+networks:
+  # The network of the ZCrypt node on this server: `validator_vnet` for chain/validator,
+  # `chain_zcrypt-net` for the foundation stack (`docker network ls` shows it).
+  node:
+    external: true
+    name: ${NODE_NETWORK:-validator_vnet}
+
+secrets:
+  mint_seed:
+    file: ./secrets/mint-seed.hex
+  vault_key:
+    file: ./secrets/vault-key.hex
+  relayer_key:
+    file: ./secrets/relayer-key.hex
+  gas_phrase:
+    file: ./secrets/gas-phrase.txt
+
+volumes:
+  usdt-data:
+  usdt-edge-data:
+  usdt-edge-config:

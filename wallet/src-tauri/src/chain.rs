@@ -416,35 +416,76 @@ pub fn pinned_chain_id(url: &str) -> Result<Vec<u8>, String> {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let live = chain_id_bytes(url).map(|b| String::from_utf8_lossy(&b).trim().to_string());
+    let (id, pin_now) = chain_id_verdict(&builtin_chains(BUILTIN_RESERVE_PINS), pinned.as_deref(), live)?;
+    if pin_now {
+        // First successful contact: pin it for all future signing.
+        if let Some(p) = &path {
+            crate::privfs::write_private(p, id.as_bytes())
+                .map_err(|e| format!("could not pin chain-id to {}: {e}", p.display()))?;
+        }
+    }
+    Ok(id.into_bytes())
+}
 
-    match chain_id_bytes(url) {
-        Ok(live_bytes) => {
-            let live = String::from_utf8_lossy(&live_bytes).trim().to_string();
-            match &pinned {
-                Some(p) if *p != live => Err(format!(
-                    "chain-id mismatch: this wallet is pinned to '{p}' but the node reports \
-                     '{live}'. Refusing to sign. Point the wallet at the correct node; only \
-                     delete the pinned chain_id.txt if you intend to switch chains."
-                )),
-                Some(_) => Ok(live_bytes), // matches the pin — safe to use
-                None => {
-                    // First successful contact: pin it for all future signing.
-                    if let Some(p) = &path {
-                        crate::privfs::write_private(p, live.as_bytes())
-                            .map_err(|e| format!("could not pin chain-id to {}: {e}", p.display()))?;
-                    }
-                    Ok(live_bytes)
+/// The decision behind [`pinned_chain_id`]: the chain id to sign for, and whether it is to
+/// be pinned now. `build_chains` are the chains this build carries reserve pins for; when
+/// there are any, a chain id outside that list is refused whether the node reports it or an
+/// earlier session pinned it, so a node cannot move the wallet to a chain the build does
+/// not pin. A build without pins (dev, the live tests) accepts any chain id.
+fn chain_id_verdict(build_chains: &[String], pinned: Option<&str>, live: Result<String, String>) -> Result<(String, bool), String> {
+    match live {
+        Ok(live) => {
+            match pinned {
+                Some(p) if p != live => {
+                    return Err(format!(
+                        "chain-id mismatch: this wallet is pinned to '{p}' but the node reports \
+                         '{live}'. Refusing to sign. Point the wallet at the correct node; only \
+                         delete the pinned chain_id.txt if you intend to switch chains."
+                    ))
                 }
+                _ => {}
             }
+            check_build_chain(build_chains, &live, "the node reports")?;
+            Ok((live, pinned.is_none()))
         }
         Err(e) => match pinned {
-            Some(p) => Ok(p.into_bytes()),
+            Some(p) => {
+                check_build_chain(build_chains, p, "this wallet is pinned to")?;
+                Ok((p.to_string(), false))
+            }
             None => Err(format!(
                 "cannot determine chain-id for signing: node unreachable ({e}) and no chain-id \
                  has been pinned yet. Connect to the node once to pin the chain, then retry."
             )),
         },
     }
+}
+
+/// The chain ids this build carries reserve pins for (empty for a build without pins).
+fn builtin_chains(pins: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in pins.unwrap_or("").split(';') {
+        let Some((id, keys)) = entry.split_once('=') else { continue };
+        let id = id.trim();
+        if !id.is_empty() && keys.split(',').any(|k| !k.trim().is_empty()) && !out.iter().any(|c| c == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// Refuse a chain id this build does not pin. A build without pins accepts any. `source`
+/// says where the id came from ("the node reports", "this wallet is pinned to").
+fn check_build_chain(build_chains: &[String], chain_id: &str, source: &str) -> Result<(), String> {
+    if build_chains.is_empty() || build_chains.iter().any(|c| c == chain_id) {
+        return Ok(());
+    }
+    Err(format!(
+        "this wallet build is for {}; {source} '{chain_id}'. Nothing was signed or sent. \
+         Point the wallet at a node of that chain.",
+        build_chains.join(", ")
+    ))
 }
 
 /// The chain id this wallet is pinned to (from `chain_id.txt`), if any. Shown in
@@ -464,9 +505,11 @@ pub fn pinned_id() -> Option<String> {
 //
 //   * A release build can carry the trusted keys (`ZCRYPT_RESERVE_PK_PINS` at compile
 //     time, `chain-id=hex[,hex...]` entries separated by `;`). For a chain listed there,
-//     only those keys are accepted and nothing the node says can add one.
-//   * Otherwise the first key seen for a (chain, asset) is pinned in the data dir, and a
-//     different key later is refused until the user accepts it explicitly (a reserve
+//     only those keys are accepted and nothing the node says can add one. Such a build
+//     also refuses any chain id it does not list (`check_build_chain`), so a node cannot
+//     step around the pins by naming another chain.
+//   * A build without pins pins the first key seen for a (chain, "zBTC") in the data dir,
+//     and a different key later is refused until the user accepts it explicitly (a reserve
 //     rotation is rare and announced).
 // ---------------------------------------------------------------------------
 
@@ -498,8 +541,67 @@ fn load_reserve_pins(path: &std::path::Path) -> std::collections::BTreeMap<Strin
     std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn reserve_pin_slot(asset: u64) -> String {
-    format!("{}:{asset}", pinned_id().unwrap_or_default())
+/// The ticker of the asset the reserve key belongs to. The pin slot is named after it, not
+/// after the asset number, because the node reports that number: a slot per number would
+/// let a node open an empty slot and have its own key pinned on first sight.
+const RESERVE_TICKER: &str = "zBTC";
+
+fn reserve_pin_slot(chain_id: &str) -> String {
+    format!("{chain_id}:{RESERVE_TICKER}")
+}
+
+/// The keys this build trusts for the chain the wallet is pinned to. `Ok(None)` means the
+/// build carries no pins and the local pin file decides. With pins, a chain id outside the
+/// build's list is refused, and a wallet that has not pinned a chain id yet is held to the
+/// keys of every chain the build lists (nothing is pinned on first sight either way).
+fn builtin_reserve_keys(pins: Option<&str>, chain_id: Option<&str>) -> Result<Option<Vec<String>>, String> {
+    let chains = builtin_chains(pins);
+    if chains.is_empty() {
+        return Ok(None);
+    }
+    match chain_id {
+        Some(id) => {
+            check_build_chain(&chains, id, "this wallet is pinned to")?;
+            Ok(builtin_reserve_pins(pins, id))
+        }
+        None => Ok(Some(chains.iter().filter_map(|c| builtin_reserve_pins(pins, c)).flatten().collect())),
+    }
+}
+
+/// Move a pin written by an earlier version (slot `chain:<asset number>`) to the ticker
+/// slot, so a wallet keeps the key it already trusts. Returns whether the map changed.
+/// More than one numbered slot for a chain means a node reported zBTC under different
+/// numbers at different times; which key is the real one cannot be told from here, so
+/// nothing is moved and the caller asks the user (`Err`).
+fn migrate_reserve_slot(pins: &mut std::collections::BTreeMap<String, Vec<String>>, chain_id: &str) -> Result<bool, String> {
+    let prefix = format!("{chain_id}:");
+    let legacy: Vec<String> = pins
+        .keys()
+        .filter(|k| k.strip_prefix(&prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())))
+        .cloned()
+        .collect();
+    if legacy.is_empty() {
+        return Ok(false);
+    }
+    let slot = reserve_pin_slot(chain_id);
+    if pins.get(&slot).is_some_and(|v| !v.is_empty()) {
+        // Already on the ticker slot: the numbered entries are leftovers.
+        for k in &legacy {
+            pins.remove(k);
+        }
+        return Ok(true);
+    }
+    if legacy.len() > 1 {
+        return Err("more than one remembered key".to_string());
+    }
+    let keys = pins.remove(&legacy[0]).unwrap_or_default();
+    pins.insert(slot, keys);
+    Ok(true)
+}
+
+fn save_reserve_pins(path: &std::path::Path, pins: &std::collections::BTreeMap<String, Vec<String>>, what: &str) -> Result<(), String> {
+    let json = serde_json::to_string(pins).map_err(|e| e.to_string())?;
+    crate::privfs::write_private(path, json.as_bytes()).map_err(|e| format!("could not {what} the reserve key: {e}"))
 }
 
 /// The decision for a reserve key the node reported, given what this wallet trusts.
@@ -530,45 +632,75 @@ fn reserve_key_verdict(builtin: Option<&[String]>, pinned: &[String], pk_hex: &s
     ))
 }
 
-/// Check a node-reported reserve key for `asset` against the trusted set, pinning it on
-/// first sight. `Err` means the key is NOT trusted and nothing may be funded to it.
-pub fn check_reserve_pk(asset: u64, pk: &[u8; 33]) -> Result<(), String> {
+/// Check a node-reported zBTC reserve key against the trusted set, pinning it on first
+/// sight. `Err` means the key is NOT trusted and nothing may be funded to it.
+pub fn check_reserve_pk(pk: &[u8; 33]) -> Result<(), String> {
     let pk_hex = hex::encode(pk);
-    let chain_id = pinned_id().unwrap_or_default();
-    let builtin = builtin_reserve_pins(BUILTIN_RESERVE_PINS, &chain_id);
+    let chain_id = pinned_id();
+    let builtin = builtin_reserve_keys(BUILTIN_RESERVE_PINS, chain_id.as_deref())?;
     let Some(path) = reserve_pin_path() else {
         // No data dir (tests / pre-setup): only the compiled-in pins can apply.
         return reserve_key_verdict(builtin.as_deref(), &[pk_hex.clone()], &pk_hex).map(|_| ());
     };
+    if builtin.is_some() {
+        // The build decides; the local pin file is not read or written.
+        return reserve_key_verdict(builtin.as_deref(), &[], &pk_hex).map(|_| ());
+    }
     let mut pins = load_reserve_pins(&path);
-    let slot = reserve_pin_slot(asset);
-    let have = pins.get(&slot).cloned().unwrap_or_default();
-    if reserve_key_verdict(builtin.as_deref(), &have, &pk_hex)? {
-        pins.entry(slot).or_default().push(pk_hex);
-        let json = serde_json::to_string(&pins).map_err(|e| e.to_string())?;
-        crate::privfs::write_private(&path, json.as_bytes()).map_err(|e| format!("could not pin the reserve key: {e}"))?;
+    if check_reserve_pk_in(&mut pins, &chain_id.unwrap_or_default(), &pk_hex)? {
+        save_reserve_pins(&path, &pins, "pin")?;
     }
     Ok(())
 }
 
-/// Trust `pk_hex` as a reserve key for `asset` from now on (the user confirmed a rotation).
-/// Refused on a chain this build pins: there the trusted keys ship with the wallet.
-pub fn accept_reserve_pk(asset: u64, pk_hex: &str) -> Result<(), String> {
+/// The local-pin half of [`check_reserve_pk`] over the pin map. `Ok(true)` means the map
+/// changed (a first pin, or a pin moved from its old slot) and is to be saved.
+fn check_reserve_pk_in(pins: &mut std::collections::BTreeMap<String, Vec<String>>, chain_id: &str, pk_hex: &str) -> Result<bool, String> {
+    let migrated = migrate_reserve_slot(pins, chain_id).map_err(|_| {
+        format!(
+            "{RESERVE_KEY_CHANGED}: this wallet remembers more than one zBTC reserve key for this chain and \
+             cannot tell which is right; the node reports this reserve key ({pk_hex}). Nothing was sent. \
+             Accept it only if you have confirmed it from the project's own channels."
+        )
+    })?;
+    let slot = reserve_pin_slot(chain_id);
+    let have = pins.get(&slot).cloned().unwrap_or_default();
+    let pin_now = reserve_key_verdict(None, &have, pk_hex)?;
+    if pin_now {
+        pins.entry(slot).or_default().push(pk_hex.to_string());
+    }
+    Ok(pin_now || migrated)
+}
+
+/// Trust `pk_hex` as a zBTC reserve key from now on (the user confirmed a rotation).
+/// Refused when this build carries pins: there the trusted keys ship with the wallet.
+pub fn accept_reserve_pk(pk_hex: &str) -> Result<(), String> {
     let pk_hex = pk_hex.trim().to_ascii_lowercase();
     if hex::decode(&pk_hex).map(|b| b.len()).unwrap_or(0) != 33 {
         return Err("not a 33-byte compressed public key".to_string());
     }
-    if builtin_reserve_pins(BUILTIN_RESERVE_PINS, &pinned_id().unwrap_or_default()).is_some() {
+    let chain_id = pinned_id();
+    if builtin_reserve_keys(BUILTIN_RESERVE_PINS, chain_id.as_deref())?.is_some() {
         return Err("this wallet build pins the reserve key for this chain; update the wallet instead".to_string());
     }
     let path = reserve_pin_path().ok_or("no wallet data directory")?;
     let mut pins = load_reserve_pins(&path);
-    let keys = pins.entry(reserve_pin_slot(asset)).or_default();
-    if !keys.contains(&pk_hex) {
-        keys.push(pk_hex);
+    accept_reserve_pk_in(&mut pins, &chain_id.unwrap_or_default(), &pk_hex);
+    save_reserve_pins(&path, &pins, "save")
+}
+
+/// The pin-map half of [`accept_reserve_pk`]. Numbered slots of an earlier version are
+/// folded in first; when they disagree (see [`migrate_reserve_slot`]) the user's choice
+/// replaces them all.
+fn accept_reserve_pk_in(pins: &mut std::collections::BTreeMap<String, Vec<String>>, chain_id: &str, pk_hex: &str) {
+    if migrate_reserve_slot(pins, chain_id).is_err() {
+        let prefix = format!("{chain_id}:");
+        pins.retain(|k, _| !k.strip_prefix(&prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())));
     }
-    let json = serde_json::to_string(&pins).map_err(|e| e.to_string())?;
-    crate::privfs::write_private(&path, json.as_bytes()).map_err(|e| format!("could not save the reserve key: {e}"))
+    let keys = pins.entry(reserve_pin_slot(chain_id)).or_default();
+    if !keys.iter().any(|k| k == pk_hex) {
+        keys.push(pk_hex.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -608,6 +740,86 @@ mod reserve_pin_tests {
         assert_eq!(builtin_reserve_pins(pins, "other"), None);
         assert_eq!(builtin_reserve_pins(None, "zcrypt-1"), None);
         assert_eq!(builtin_reserve_pins(Some("zcrypt-1="), "zcrypt-1"), None);
+    }
+
+    fn chains(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_pinned_build_refuses_a_chain_id_it_does_not_pin() {
+        let build = chains(&["zcrypt-1"]);
+        // First contact with the right chain pins it; later contacts just use it.
+        assert_eq!(chain_id_verdict(&build, None, Ok("zcrypt-1".into())), Ok(("zcrypt-1".into(), true)));
+        assert_eq!(chain_id_verdict(&build, Some("zcrypt-1"), Ok("zcrypt-1".into())), Ok(("zcrypt-1".into(), false)));
+        assert_eq!(chain_id_verdict(&build, Some("zcrypt-1"), Err("down".into())), Ok(("zcrypt-1".into(), false)));
+        // A node naming another chain on first contact is refused and nothing is pinned.
+        let e = chain_id_verdict(&build, None, Ok("evil-1".into())).unwrap_err();
+        assert!(e.contains("this wallet build is for zcrypt-1") && e.contains("evil-1"), "{e}");
+        // A pin an earlier version took from such a node is refused too, online or offline.
+        assert!(chain_id_verdict(&build, Some("evil-1"), Ok("evil-1".into())).is_err());
+        assert!(chain_id_verdict(&build, Some("evil-1"), Err("down".into())).is_err());
+        // The usual mismatch and never-connected errors are unchanged.
+        assert!(chain_id_verdict(&build, Some("zcrypt-1"), Ok("evil-1".into())).unwrap_err().contains("chain-id mismatch"));
+        assert!(chain_id_verdict(&build, None, Err("down".into())).is_err());
+    }
+
+    #[test]
+    fn a_build_without_pins_accepts_any_chain_id() {
+        assert_eq!(chain_id_verdict(&[], None, Ok("zcrypt-e2e".into())), Ok(("zcrypt-e2e".into(), true)));
+        assert_eq!(chain_id_verdict(&[], Some("devnet"), Err("down".into())), Ok(("devnet".into(), false)));
+        assert!(builtin_chains(None).is_empty());
+        assert_eq!(builtin_chains(Some("zcrypt-1=02aa;zcrypt-test=02cc;empty=;junk")), chains(&["zcrypt-1", "zcrypt-test"]));
+    }
+
+    #[test]
+    fn build_keys_follow_the_pinned_chain_and_never_fall_through_to_first_sight() {
+        let pins = Some("zcrypt-1=02aa;zcrypt-test=02cc");
+        assert_eq!(builtin_reserve_keys(None, Some("anything")), Ok(None));
+        assert_eq!(builtin_reserve_keys(pins, Some("zcrypt-1")), Ok(Some(vec!["02aa".to_string()])));
+        // Another chain id is an error, not "no pins for this chain".
+        assert!(builtin_reserve_keys(pins, Some("evil-1")).unwrap_err().contains("this wallet build is for"));
+        // No chain id pinned yet: every key the build lists, and nothing else.
+        assert_eq!(builtin_reserve_keys(pins, None), Ok(Some(vec!["02aa".to_string(), "02cc".to_string()])));
+    }
+
+    fn map(entries: &[(&str, &[&str])]) -> std::collections::BTreeMap<String, Vec<String>> {
+        entries.iter().map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect())).collect()
+    }
+
+    #[test]
+    fn the_pin_slot_is_named_by_ticker_and_an_old_numbered_pin_moves_into_it() {
+        // An existing user: key A pinned under the asset number by an earlier version.
+        let mut pins = map(&[("zcrypt-1:1", &[A]), ("other:1", &[B])]);
+        assert_eq!(check_reserve_pk_in(&mut pins, "zcrypt-1", A), Ok(true), "moved, so saved");
+        assert_eq!(pins, map(&[("zcrypt-1:zBTC", &[A]), ("other:1", &[B])]));
+        assert_eq!(check_reserve_pk_in(&mut pins, "zcrypt-1", A), Ok(false));
+        // Whatever asset number a node reports, there is no fresh slot to pin B into.
+        let e = check_reserve_pk_in(&mut pins, "zcrypt-1", B).unwrap_err();
+        assert!(e.starts_with(RESERVE_KEY_CHANGED), "{e}");
+        // The old pin still guards on the very first check after the update.
+        let mut pins = map(&[("zcrypt-1:1", &[A])]);
+        assert!(check_reserve_pk_in(&mut pins, "zcrypt-1", B).is_err());
+        // A new wallet pins on first sight under the ticker.
+        let mut pins = map(&[]);
+        assert_eq!(check_reserve_pk_in(&mut pins, "zcrypt-1", A), Ok(true));
+        assert_eq!(pins, map(&[("zcrypt-1:zBTC", &[A])]));
+    }
+
+    #[test]
+    fn two_numbered_pins_are_not_merged_and_the_user_decides() {
+        // An earlier version was shown zBTC under two numbers: one of the keys is not real.
+        let mut pins = map(&[("zcrypt-1:1", &[A]), ("zcrypt-1:7", &[B])]);
+        let e = check_reserve_pk_in(&mut pins, "zcrypt-1", B).unwrap_err();
+        assert!(e.starts_with(RESERVE_KEY_CHANGED) && e.contains(&format!("reserve key ({B})")), "{e}");
+        assert_eq!(pins.len(), 2, "nothing moved");
+        accept_reserve_pk_in(&mut pins, "zcrypt-1", A);
+        assert_eq!(pins, map(&[("zcrypt-1:zBTC", &[A])]));
+        assert!(check_reserve_pk_in(&mut pins, "zcrypt-1", B).is_err());
+        // Accepting a rotation on a migrated wallet keeps the old key and adds the new one.
+        let mut pins = map(&[("zcrypt-1:1", &[A])]);
+        accept_reserve_pk_in(&mut pins, "zcrypt-1", B);
+        assert_eq!(pins, map(&[("zcrypt-1:zBTC", &[A, B])]));
     }
 }
 
@@ -1110,11 +1322,11 @@ fn index_window(url: &str, lo: i64, hi: i64) -> Result<Vec<IndexedTx>, WindowErr
         };
         let txs = res["txs"].as_array().cloned().unwrap_or_default();
         let got = txs.len();
-        for t in txs {
-            let h = t["height"].as_str().and_then(|s| s.parse::<i64>().ok());
-            let raw = t["tx"].as_str().and_then(|s| B64.decode(s).ok());
-            if let (Some(h), Some(raw)) = (h, raw) {
-                rows.push((h, t["index"].as_u64().unwrap_or(0) as u32, raw));
+        for t in &txs {
+            match delivered_index_row(t) {
+                Ok(Some(row)) => rows.push(row),
+                Ok(None) => {} // in the block, but it failed at delivery: it changed nothing
+                Err(e) => return Err((rows, format!("page {page}: {e}"))),
             }
         }
         if got == 0 || page * INDEX_PER_PAGE >= total {
@@ -1122,6 +1334,64 @@ fn index_window(url: &str, lo: i64, hi: i64) -> Result<Vec<IndexedTx>, WindowErr
         }
         page += 1;
     }
+}
+
+/// The delivery result code of one transaction result object (a `tx_search` row's
+/// `tx_result`, or an entry of `block_results.txs_results`). A block can hold a transaction
+/// that failed when it was delivered, and such a transaction changed nothing on chain. An
+/// object with no `code` is code 0 (the proto3 default); anything that is not a result
+/// object is an error, so a malformed answer never reads as "delivered". The same rule as
+/// the bridge's `Zcrypt::block_txs`.
+fn result_code(res: &Value) -> Result<i64, String> {
+    if !res.is_object() {
+        return Err("malformed tx result".to_string());
+    }
+    match &res["code"] {
+        Value::Null => Ok(0),
+        c => c.as_i64().ok_or_else(|| "malformed result code".to_string()),
+    }
+}
+
+/// One `tx_search` row: `Some` when the transaction was delivered (result code 0), `None`
+/// when it is in a block but failed. A row that cannot be read is an error, never a skip:
+/// the window is asked for again instead of being scanned with a hole in it.
+fn delivered_index_row(t: &Value) -> Result<Option<IndexedTx>, String> {
+    let h = t["height"].as_str().and_then(|s| s.parse::<i64>().ok()).ok_or("tx_search: row without a height")?;
+    let code = result_code(&t["tx_result"]).map_err(|e| format!("tx_search height {h}: {e}"))?;
+    let raw = t["tx"]
+        .as_str()
+        .and_then(|s| B64.decode(s).ok())
+        .ok_or_else(|| format!("tx_search height {h}: undecodable tx"))?;
+    Ok((code == 0).then(|| (h, t["index"].as_u64().unwrap_or(0) as u32, raw)))
+}
+
+/// The delivered transactions of one block: `block` is a `/block` response, `results` the
+/// `/block_results` response for the same height. The two lists must be the same length
+/// and every transaction must decode; anything else is an error.
+fn delivered_block_txs(block: &Value, results: &Value, height: i64) -> Result<Vec<Vec<u8>>, String> {
+    if let Some(msg) = results["error"]["data"].as_str().or_else(|| results["error"]["message"].as_str()) {
+        return Err(format!("block_results {height}: {msg}"));
+    }
+    let Some(raw) = block["result"]["block"]["data"]["txs"].as_array() else {
+        return Err(format!("block {height}: no txs in RPC response"));
+    };
+    let Some(res) = results["result"]["txs_results"].as_array() else {
+        return Err(format!("block_results {height}: no txs_results in RPC response"));
+    };
+    if raw.len() != res.len() {
+        return Err(format!("block {height}: {} txs but {} results", raw.len(), res.len()));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for (t, r) in raw.iter().zip(res) {
+        let bytes = t
+            .as_str()
+            .and_then(|s| B64.decode(s).ok())
+            .ok_or_else(|| format!("block {height}: undecodable tx in RPC response"))?;
+        if result_code(r).map_err(|e| format!("block_results {height}: {e}"))? == 0 {
+            out.push(bytes);
+        }
+    }
+    Ok(out)
 }
 
 /// Group index rows into per-block transaction lists, ascending by height and by position
@@ -1153,7 +1423,9 @@ fn indexed_prefix(rows: Vec<IndexedTx>, from: i64, error: Option<String>) -> Sca
 }
 
 /// The pre-index scan: page through block headers 20 at a time and fetch each block that
-/// has transactions.
+/// has transactions, together with its delivery results (one more request, only for those
+/// blocks). If the results cannot be read the scan stops below that block and is resumed
+/// later: its transactions are never taken as delivered on the block's word alone.
 fn scan_blocks_walk(url: &str, from: i64, to: i64, progress: &dyn Fn(i64, i64)) -> ScanFetch {
     let mut out = ScanFetch::empty(from - 1);
     if from > to {
@@ -1185,20 +1457,22 @@ fn scan_blocks_walk(url: &str, from: i64, to: i64, progress: &dyn Fn(i64, i64)) 
         };
         for h in metas {
             let bu = format!("{}/block?height={}", base(url), h);
-            match get_json_retry(&bu) {
-                Ok(b) => {
-                    let txs: Vec<Vec<u8>> = b["result"]["block"]["data"]["txs"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|t| t.as_str().and_then(|s| B64.decode(s).ok()))
-                        .collect();
-                    out.blocks.push((h, txs));
+            let ru = format!("{}/block_results?height={}", base(url), h);
+            let delivered = get_json_retry(&bu)
+                .map_err(|e| format!("block {h}: {e}"))
+                .and_then(|b| {
+                    let r = get_json_retry(&ru).map_err(|e| format!("block_results {h}: {e}"))?;
+                    delivered_block_txs(&b, &r, h)
+                });
+            match delivered {
+                Ok(txs) => {
+                    if !txs.is_empty() {
+                        out.blocks.push((h, txs));
+                    }
                     out.covered_to = h;
                 }
                 Err(e) => {
-                    out.error = Some(format!("block {h}: {e}"));
+                    out.error = Some(e);
                     return out;
                 }
             }
@@ -1295,6 +1569,43 @@ mod scan_index_tests {
         // The very first window failing means the index cannot be used at all.
         let mut dead = |_: i64, _: i64| -> Result<Vec<IndexedTx>, WindowError> { Err((Vec::new(), "no index".into())) };
         assert_eq!(scan_windows(10, 50, &mut dead, &|_| {}).err().as_deref(), Some("no index"));
+    }
+
+    fn b64(b: &[u8]) -> String {
+        B64.encode(b)
+    }
+
+    #[test]
+    fn an_index_row_that_failed_at_delivery_is_skipped_and_a_broken_row_is_an_error() {
+        let row = |code: Value| serde_json::json!({ "height": "7", "index": 2, "tx": b64(&[0x58, 1]), "tx_result": code });
+        assert_eq!(delivered_index_row(&row(serde_json::json!({ "code": 0 }))), Ok(Some((7, 2, vec![0x58, 1]))));
+        // No `code` field is code 0.
+        assert_eq!(delivered_index_row(&row(serde_json::json!({ "log": "" }))), Ok(Some((7, 2, vec![0x58, 1]))));
+        // Included in the block, rejected at delivery: not a transaction the scan may act on.
+        assert_eq!(delivered_index_row(&row(serde_json::json!({ "code": 1, "log": "double spend" }))), Ok(None));
+        // No result, a result that is not an object, or a code that is not a number: error.
+        assert!(delivered_index_row(&serde_json::json!({ "height": "7", "tx": b64(&[1]) })).is_err());
+        assert!(delivered_index_row(&row(serde_json::json!("ok"))).is_err());
+        assert!(delivered_index_row(&row(serde_json::json!({ "code": "0" }))).is_err());
+        assert!(delivered_index_row(&serde_json::json!({ "tx": b64(&[1]), "tx_result": { "code": 0 } })).is_err());
+        assert!(delivered_index_row(&serde_json::json!({ "height": "7", "tx": "***", "tx_result": { "code": 0 } })).is_err());
+    }
+
+    #[test]
+    fn a_walked_block_keeps_only_delivered_txs_and_fails_closed_without_results() {
+        let block = serde_json::json!({ "result": { "block": { "data": { "txs": [b64(&[1]), b64(&[2]), b64(&[3])] } } } });
+        let results = |codes: &[i64]| {
+            let v: Vec<Value> = codes.iter().map(|c| serde_json::json!({ "code": c })).collect();
+            serde_json::json!({ "result": { "txs_results": v } })
+        };
+        assert_eq!(delivered_block_txs(&block, &results(&[0, 5, 0]), 9), Ok(vec![vec![1], vec![3]]));
+        assert_eq!(delivered_block_txs(&block, &results(&[1, 1, 1]), 9), Ok(Vec::new()));
+        // Fewer results than txs, no results, an RPC error, a pruned height: all errors.
+        assert!(delivered_block_txs(&block, &results(&[0, 0]), 9).is_err());
+        assert!(delivered_block_txs(&block, &serde_json::json!({ "result": { "txs_results": null } }), 9).is_err());
+        assert!(delivered_block_txs(&block, &serde_json::json!({ "error": { "message": "height 9 is not available" } }), 9).is_err());
+        assert!(delivered_block_txs(&block, &serde_json::json!({}), 9).is_err());
+        assert!(delivered_block_txs(&serde_json::json!({ "result": {} }), &results(&[]), 9).is_err());
     }
 
     #[test]
