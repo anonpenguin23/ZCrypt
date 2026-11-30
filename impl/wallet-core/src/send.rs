@@ -52,6 +52,9 @@ pub struct ProvedTransfer {
     pub tx: Vec<u8>,
     /// The change coin, recorded once the node accepts the transfer.
     change: Option<CoinRecord>,
+    /// The payment, when it goes to this account's own receive address (merging coins, or a
+    /// transfer to oneself): recorded with the change, so the balance drops by the fee alone.
+    own_payment: Option<CoinRecord>,
 }
 
 /// Picks the coins for sending `amount` to `to` (largest first, at most two). Refuses what the
@@ -124,6 +127,7 @@ pub fn prove_transfer(
     leaves: &[Commitment],
     chain_id: &str,
 ) -> Result<ProvedTransfer, Error> {
+    store.check_account(keys)?;
     let to = address::parse(&plan.to.address)?;
     let inputs: Vec<Coin> = plan
         .inputs
@@ -208,30 +212,39 @@ pub fn prove_transfer(
             0,
         )
     });
+    let own_payment = if plan.to.address == keys.address() {
+        let coin = keys.master().own_coin(plan.amount, pay_blind);
+        if coin.commitment() != output_commitment(&outputs[1]) {
+            return Err(Error::BindCheck(
+                "the payment to this account does not open under its keys".into(),
+            ));
+        }
+        Some(CoinRecord::new(&coin, Owner::Receive, 0))
+    } else {
+        None
+    };
     Ok(ProvedTransfer {
         plan: plan.clone(),
         tx,
         change,
+        own_payment,
     })
 }
 
-/// Records an accepted transfer: its inputs spent and its change coin owned, at the block height
-/// the node gave. Later scans see the same block and change nothing.
+/// Records an accepted transfer: its inputs spent and its change coin owned (and the payment, when
+/// it is to this account), at the block height the node gave. Later scans see the same block and
+/// change nothing.
 pub fn record_broadcast(store: &mut CoinStore, proved: &ProvedTransfer, accepted: &Broadcast) {
     for com in &proved.plan.inputs {
         if let Some(c) = store.coins.iter_mut().find(|c| &c.commitment == com) {
             c.mark_spent(accepted.height);
         }
     }
-    if let Some(change) = &proved.change {
-        if store
-            .coins
-            .iter()
-            .all(|c| c.commitment != change.commitment)
-        {
+    for own in proved.change.iter().chain(&proved.own_payment) {
+        if store.coins.iter().all(|c| c.commitment != own.commitment) {
             store.coins.push(CoinRecord {
                 height: accepted.height,
-                ..change.clone()
+                ..own.clone()
             });
         }
     }
@@ -258,10 +271,7 @@ fn bind_check(
     if stx.fee != 0 {
         return Err(Error::BindCheck("the in-proof fee must be 0".into()));
     }
-    let expected: Vec<Commitment> = outputs
-        .iter()
-        .map(|(v, b, pk, a)| commit_asset(*v, b, pk, *a))
-        .collect();
+    let expected: Vec<Commitment> = outputs.iter().map(output_commitment).collect();
     if stx.output_commitments != expected {
         return Err(Error::BindCheck(
             "the proof's outputs are not the approved burn, payment and change".into(),
@@ -279,6 +289,10 @@ fn bind_check(
     }
     shield_tx::verify(chain_id.as_bytes(), stx).map_err(Error::BindCheck)?;
     Ok(())
+}
+
+fn output_commitment((value, blind, pk, asset): &OutCoin) -> Commitment {
+    commit_asset(*value, blind, pk, *asset)
 }
 
 fn encode(burn: u64, burn_blind: &Blind, stx: &ShieldTx) -> Vec<u8> {

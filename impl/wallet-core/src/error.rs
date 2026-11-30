@@ -36,6 +36,12 @@ pub enum Error {
     CoinNotOnChain,
     #[error("the commitment tree refused a leaf: {0}")]
     Tree(String),
+    #[error(
+        "this store found ZCRYPT in block {found}; a scan from block {asked} would skip it, so the start must be block {found} or earlier"
+    )]
+    RestartLater { found: u64, asked: u64 },
+    #[error("this store belongs to another account: it was made for a different recovery phrase")]
+    AccountMismatch,
     #[error("the prover could not build the transfer")]
     Prove,
     #[error("the built transfer failed its own check and was not released: {0}")]
@@ -58,6 +64,8 @@ impl Error {
             Error::InsufficientFunds { .. } => "insufficient-funds",
             Error::NeedsConsolidation { .. } => "needs-consolidation",
             Error::CoinNotOnChain => "coin-not-on-chain",
+            Error::RestartLater { .. } => "restart-later",
+            Error::AccountMismatch => "account-mismatch",
             Error::Prove => "prove",
             Error::BindCheck(_) => "bind-check",
         }

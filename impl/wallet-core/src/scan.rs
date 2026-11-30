@@ -92,6 +92,7 @@ pub fn scan(
     blocks: &[CompactBlock],
     covered_to: u64,
 ) -> Result<ScanOutcome, Error> {
+    store.check_account(keys)?;
     let mut outcome = ScanOutcome::default();
     // Widen the change window until a pass finds no key past it: a coin on change key i can only
     // be found once keys up to i are tried, and the pass that finds it re-reads the same blocks.

@@ -249,3 +249,296 @@ fn the_store_round_trips_and_refuses_another_chain() {
     // No secret in the debug form.
     assert!(!format!("{:?}", store.coins[0]).contains(&store.coins[0].blind[0].to_string()));
 }
+
+#[test]
+fn a_transfer_to_the_own_address_costs_the_fee_alone() {
+    // ZCRYPT sent to the wallet's own address: the balance drops by the fee the moment the node
+    // accepts it, and the scan of that block adds nothing (no second coin, no second line).
+    let alice = Keys::from_mnemonic(ALICE, "").unwrap();
+    let mut store = CoinStore::new(&status(), CHAIN_ID);
+    let (funded, shield) = funding(&alice.address(), 5 * ATOMIC);
+    scan::scan(&alice, &mut store, &[block(3, vec![shield])], 4).unwrap();
+
+    let plan = plan_transfer(&store, &alice.address(), ATOMIC).unwrap();
+    let proved = prove_transfer(&alice, &mut store, &plan, &pool(&[funded]), CHAIN_ID).unwrap();
+    record_broadcast(
+        &mut store,
+        &proved,
+        &Broadcast {
+            hash: "AB".into(),
+            height: 7,
+        },
+    );
+    assert_eq!(store.balance().spendable, 5 * ATOMIC - FEE);
+    assert_eq!(store.balance().coins, 2, "the payment and the change");
+    assert!(matches!(
+        store.history()[0],
+        HistoryEntry::Sent {
+            amount: ATOMIC,
+            fee: FEE,
+            height: 7,
+            ..
+        }
+    ));
+
+    let before = store.clone();
+    let out = scan::scan(&alice, &mut store, &[block(7, compact_tx(&proved.tx))], 8).unwrap();
+    assert!(out.received.is_empty() && out.spent == 0, "{out:?}");
+    assert_eq!(store.coins, before.coins);
+    assert_eq!(store.history, before.history);
+
+    // The payment is spendable: it is the receive key's coin, as the scan would have found it.
+    let next = plan_transfer(&store, &alice.address(), 4 * ATOMIC).unwrap();
+    assert_eq!(next.inputs.len(), 2);
+}
+
+#[test]
+fn a_new_store_starts_at_its_birthday() {
+    use zcrypt_wallet_core::store::{
+        birthday_height, Birthday, BIRTH_MARGIN_BLOCKS, MAX_BLOCKS_PER_DAY,
+    };
+    let tip = 2_453_060;
+    assert_eq!(
+        birthday_height(Birthday::Now, tip),
+        tip - BIRTH_MARGIN_BLOCKS
+    );
+    assert_eq!(
+        birthday_height(Birthday::DaysAgo(7), tip),
+        tip - 7 * MAX_BLOCKS_PER_DAY - BIRTH_MARGIN_BLOCKS
+    );
+    assert_eq!(
+        birthday_height(Birthday::DaysAgo(365), tip),
+        1,
+        "never below the first block"
+    );
+    assert_eq!(birthday_height(Birthday::Genesis, tip), 1);
+    assert_eq!(birthday_height(Birthday::Now, 3), 1);
+    assert_eq!(Birthday::parse("now").unwrap(), Birthday::Now);
+    assert_eq!(Birthday::parse("days:30").unwrap(), Birthday::DaysAgo(30));
+    assert_eq!(Birthday::parse("genesis").unwrap(), Birthday::Genesis);
+    assert!(Birthday::parse("days:").is_err() && Birthday::parse("soon").is_err());
+
+    let store = CoinStore::starting_at(&status(), CHAIN_ID, 1_000);
+    assert_eq!((store.birthday, store.scan_height), (1_000, 999));
+    assert_eq!(
+        CoinStore::new(&status(), CHAIN_ID).scan_height,
+        0,
+        "new() still scans from genesis"
+    );
+
+    // A store written before birthdays existed reads back as one that scanned from genesis.
+    let mut old = serde_json::to_value(CoinStore::new(&status(), CHAIN_ID)).unwrap();
+    old.as_object_mut().unwrap().remove("birthday");
+    assert_eq!(
+        CoinStore::from_bytes(old.to_string().as_bytes())
+            .unwrap()
+            .birthday,
+        0
+    );
+}
+
+#[test]
+fn a_restart_scans_again_from_another_block_and_keeps_change_keys_and_sends() {
+    let alice = Keys::from_mnemonic(ALICE, "").unwrap();
+    let bob = Keys::from_mnemonic(BOB, "").unwrap();
+    let mut store = CoinStore::starting_at(&status(), CHAIN_ID, 100);
+    let (funded, shield) = funding(&alice.address(), 3 * ATOMIC);
+    let paid = block(120, vec![shield]);
+    scan::scan(&alice, &mut store, std::slice::from_ref(&paid), 130).unwrap();
+    let plan = plan_transfer(&store, &bob.address(), ATOMIC).unwrap();
+    let proved = prove_transfer(&alice, &mut store, &plan, &pool(&[funded]), CHAIN_ID).unwrap();
+    record_broadcast(
+        &mut store,
+        &proved,
+        &Broadcast {
+            hash: "CD".into(),
+            height: 140,
+        },
+    );
+    let sent = block(140, compact_tx(&proved.tx));
+    scan::scan(&alice, &mut store, std::slice::from_ref(&sent), 150).unwrap();
+
+    // Again from block 50: the coins come back from the chain alone, the send stays listed, and
+    // the next change key is still the one after those used.
+    let mut again = store.restarted_at(50).unwrap();
+    assert_eq!(
+        (again.birthday, again.scan_height, again.next_change),
+        (50, 49, store.next_change)
+    );
+    assert!(again.coins.is_empty());
+    assert_eq!(
+        again.history.len(),
+        1,
+        "only the send: the receipt comes back with the scan"
+    );
+    scan::scan(&alice, &mut again, &[paid.clone(), sent.clone()], 150).unwrap();
+    assert_eq!(again.balance(), store.balance());
+    assert_eq!(again.history.len(), 2);
+
+    // After the first block that holds a coin (30 days, then 1 day): it would drop the coin of
+    // block 120, so it is refused, and the store is unchanged. Block 120 itself finds it again.
+    let before = again.clone();
+    assert_eq!(again.first_found(), Some(120));
+    for later in [121, 130, 145] {
+        let err = again.restarted_at(later).unwrap_err();
+        assert!(
+            matches!(err, Error::RestartLater { found: 120, asked } if asked == later),
+            "{err}"
+        );
+        assert_eq!(err.kind(), "restart-later");
+    }
+    assert_eq!(again, before);
+    let mut from_coin = again.restarted_at(120).unwrap();
+    scan::scan(&alice, &mut from_coin, &[paid.clone(), sent.clone()], 150).unwrap();
+    assert_eq!(
+        (from_coin.balance(), from_coin.history.len()),
+        (store.balance(), 2)
+    );
+
+    // From the first block: until the scan again reaches block 120, the store holds only the
+    // send, yet a later start (a day, a week) would still drop the coin of block 120 and the
+    // change of block 140. The floor of what it knew refuses it, and lifts once the scan passes.
+    let mut genesis = again.restarted_at(1).unwrap();
+    assert_eq!(genesis.found_floor, Some(120));
+    scan::scan(&alice, &mut genesis, &[], 100).unwrap();
+    assert!(genesis.coins.is_empty());
+    for later in [121, 141, 1_000] {
+        let err = genesis.restarted_at(later).unwrap_err();
+        assert!(
+            matches!(err, Error::RestartLater { found: 120, .. }),
+            "{err}"
+        );
+    }
+    assert!(genesis
+        .restart_offers(2_000_000)
+        .iter()
+        .all(|&(_, h)| h <= 120));
+    scan::scan(&alice, &mut genesis, &[paid, sent], 150).unwrap();
+    assert_eq!(
+        genesis.first_found(),
+        Some(120),
+        "the coin itself, found again"
+    );
+    assert_eq!(genesis.balance(), store.balance());
+    assert!(genesis.restarted_at(121).is_err());
+}
+
+#[test]
+fn a_later_restart_keeps_the_question_about_earlier_blocks_and_an_earlier_one_answers_it() {
+    let mut restored = CoinStore::starting_at(&status(), CHAIN_ID, 1_000);
+    restored.earlier_unscanned = true;
+    assert!(
+        restored.restarted_at(2_000).unwrap().earlier_unscanned,
+        "blocks before 1000 still unscanned"
+    );
+    assert!(!restored.restarted_at(500).unwrap().earlier_unscanned);
+}
+
+#[test]
+fn a_store_may_start_later_when_it_found_nothing_before_and_the_offers_are_what_it_can_take() {
+    use zcrypt_wallet_core::store::{Birthday, MAX_BLOCKS_PER_DAY};
+    let tip = 2_453_060;
+    let day = tip - MAX_BLOCKS_PER_DAY - 10;
+    // A store made before birthdays, still scanning from genesis, that found nothing: skipping
+    // ahead loses nothing it knows.
+    let mut legacy = CoinStore::new(&status(), CHAIN_ID);
+    legacy.birthday = 0;
+    legacy.scan_height = 1_000_000;
+    let skipped = legacy.restarted_at(day).unwrap();
+    assert_eq!((skipped.birthday, skipped.scan_height), (day, day - 1));
+    let offers: Vec<_> = legacy
+        .restart_offers(tip)
+        .into_iter()
+        .map(|(b, _)| b)
+        .collect();
+    assert_eq!(
+        offers,
+        vec![Birthday::DaysAgo(1), Birthday::DaysAgo(7)],
+        "a month back and genesis are block 1 on this chain, the store's own start"
+    );
+
+    // A store with a coin offers only what starts before it.
+    let alice = Keys::from_mnemonic(ALICE, "").unwrap();
+    let mut held = CoinStore::starting_at(&status(), CHAIN_ID, day);
+    let (_, shield) = funding(&alice.address(), ATOMIC);
+    scan::scan(&alice, &mut held, &[block(day + 5, vec![shield])], day + 10).unwrap();
+    let offers: Vec<_> = held
+        .restart_offers(tip)
+        .into_iter()
+        .map(|(b, h)| (b.text(), h))
+        .collect();
+    assert_eq!(
+        offers,
+        vec![
+            ("days:7".to_string(), tip - 7 * MAX_BLOCKS_PER_DAY - 10),
+            ("genesis".to_string(), 1),
+        ],
+        "a month back is the first block on this chain: offered as that"
+    );
+    assert!(
+        held.restarted_at(day + 5).is_ok(),
+        "the coin's own block finds it again"
+    );
+    assert!(held.restarted_at(day + 6).is_err());
+
+    // A store whose only line is a send still knows of that block: its change came there and its
+    // inputs before it. A later start is refused; one at or before the send is taken.
+    let mut sent_only = CoinStore::new(&status(), CHAIN_ID);
+    sent_only.scan_height = 1_000_000;
+    sent_only.history.push(HistoryEntry::Sent {
+        height: 500,
+        amount: ATOMIC,
+        fee: 1,
+        to: "zc1…".into(),
+        fingerprint: "f".into(),
+        hash: "AB".into(),
+    });
+    assert_eq!(sent_only.first_found(), Some(500));
+    assert!(sent_only.restart_offers(tip).is_empty());
+    assert!(matches!(
+        sent_only.restarted_at(day),
+        Err(Error::RestartLater { found: 500, .. })
+    ));
+    let again = sent_only.restarted_at(500).unwrap();
+    assert_eq!(again.history, sent_only.history);
+}
+
+#[test]
+fn a_store_belongs_to_the_account_that_first_used_it() {
+    let alice = Keys::from_mnemonic(ALICE, "").unwrap();
+    let bob = Keys::from_mnemonic(BOB, "").unwrap();
+    let (funded, shield) = funding(&alice.address(), 5 * ATOMIC);
+    let blocks = [block(3, vec![shield])];
+
+    let mut store = CoinStore::new(&status(), CHAIN_ID);
+    assert_eq!(store.account, None);
+    scan::scan(&alice, &mut store, &blocks, 3).unwrap();
+    assert_eq!(store.account, Some(alice.address()));
+
+    // Another phrase's keys neither scan into the store nor spend from it, and the store is untouched.
+    let before = store.clone();
+    let err = scan::scan(&bob, &mut store, &blocks, 4).unwrap_err();
+    assert!(matches!(err, Error::AccountMismatch));
+    assert_eq!(err.kind(), "account-mismatch");
+    let plan = plan_transfer(&store, &alice.address(), ATOMIC).unwrap();
+    let leaves = pool(&[funded]);
+    assert!(matches!(
+        prove_transfer(&bob, &mut store, &plan, &leaves, CHAIN_ID),
+        Err(Error::AccountMismatch)
+    ));
+    assert_eq!(store, before);
+
+    // The binding survives the file and a restart; the owner still scans into it.
+    let mut reread = CoinStore::from_bytes(&store.to_bytes()).unwrap();
+    assert_eq!(reread.account, Some(alice.address()));
+    assert!(reread.restarted_at(1).unwrap().check_account(&bob).is_err());
+    scan::scan(&alice, &mut reread, &blocks, 4).unwrap();
+
+    // A store written before the binding existed is unbound and takes its first user.
+    let mut old: serde_json::Value = serde_json::from_slice(&store.to_bytes()).unwrap();
+    old.as_object_mut().unwrap().remove("account");
+    let mut legacy = CoinStore::from_bytes(old.to_string().as_bytes()).unwrap();
+    assert_eq!(legacy.account, None);
+    legacy.check_account(&alice).unwrap();
+    assert_eq!(legacy.account, Some(alice.address()));
+}

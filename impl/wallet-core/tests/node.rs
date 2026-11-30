@@ -75,10 +75,25 @@ fn leaves_are_64_byte_little_endian_limbs() {
 }
 
 #[test]
+fn tx_search_page_is_bounded_to_one_transaction() {
+    // A mainnet transfer is up to 5.8 MB as JSON; a page must stay under 6 MB (bug-723).
+    assert_eq!(TX_SEARCH_PER_PAGE, 1);
+    assert!(tx_search_path(1, 1_000, 1).contains("&per_page=1&"));
+}
+
+#[test]
 fn tx_search_pages() {
     assert_eq!(
         tx_search_path(5, 9, 2),
-        "/tx_search?query=%22tx.height%3E%3D5%20AND%20tx.height%3C%3D9%22&per_page=10&page=2&order_by=%22asc%22"
+        "/tx_search?query=%22tx.height%3E%3D5%20AND%20tx.height%3C%3D9%22&per_page=1&page=2&order_by=%22asc%22"
+    );
+    assert_eq!(
+        tx_search_page_path(5, 9, 3, 2),
+        "/tx_search?query=%22tx.height%3E%3D5%20AND%20tx.height%3C%3D9%22&per_page=2&page=3&order_by=%22asc%22"
+    );
+    assert!(
+        tx_search_page_path(5, 9, 1, 0).contains("&per_page=1&"),
+        "a page holds at least one"
     );
     let json = format!(
         r#"{{"result":{{"txs":[{{"height":"7","index":1,"tx":"{}"}},{{"height":"7","index":0,"tx":"{}"}}],"total_count":"12"}}}}"#,

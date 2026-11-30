@@ -1,8 +1,8 @@
 //! A ZCrypt node's replies, and the request paths that produce them.
 //!
-//! A ZCrypt node is CometBFT 0.38 in front of the ABCI app (`zcrypt-abci-node`). This module only builds paths
-//! and parses JSON text: the caller does the HTTP, against the node URL the user chose, with
-//! no key. Every path is relative to that URL.
+//! A ZCrypt node is CometBFT 0.38 in front of the ABCI app (`zcrypt-abci-node`). This module only
+//! builds paths and parses JSON text: the caller does the HTTP, against the node URL the user
+//! chose, with no key. Every path is relative to that URL.
 //!
 //! Sync, in order:
 //! 1. `GET` [`STATUS_PATH`] -> [`parse_status`]; `GET` [`abci_query_path`]`(`[`CHAIN_ID_QUERY`]`)`
@@ -31,9 +31,10 @@ pub const CHAIN_ID_QUERY: &str = "/chain_id";
 pub const LEAF_PAGE_QUERY: &str = "/commit/leaf_page";
 /// Bytes of one commitment-tree leaf on the wire (8 little-endian u64 limbs).
 pub const LEAF_BYTES: usize = 64;
-/// Transactions per `tx_search` page. A ZCRYPT transfer is ~2.1 MB with its proof, so ten keep a
-/// page near 20 MB (wallet/src-tauri uses the same; a page of 100 broke the node's edge proxy).
-pub const TX_SEARCH_PER_PAGE: u32 = 10;
+/// Transactions per `tx_search` page. A mainnet ZCRYPT transfer is 2.1 to 4.3 MB with its proof
+/// (2.9 to 5.8 MB as JSON), so one transaction keeps a page under 6 MB; a page of ten was about
+/// 34 MB and ran a phone out of memory (a page of 100 broke the node's edge proxy).
+pub const TX_SEARCH_PER_PAGE: u32 = 1;
 /// Blocks below the tip a sync leaves for the next pass: the node indexes a block just after
 /// committing it, so the newest one or two may not be searchable yet.
 pub const INDEX_LAG_BLOCKS: u64 = 2;
@@ -174,10 +175,18 @@ pub(crate) fn leaf_to_bytes(c: &Commitment) -> [u8; LEAF_BYTES] {
     out
 }
 
-/// `tx_search` of every transaction with `from <= height <= to`, ascending, `page` from 1.
+/// `tx_search` of every transaction with `from <= height <= to`, ascending, `page` from 1, of
+/// [`TX_SEARCH_PER_PAGE`] transactions.
 pub fn tx_search_path(from: u64, to: u64, page: u32) -> String {
+    tx_search_page_path(from, to, page, TX_SEARCH_PER_PAGE)
+}
+
+/// [`tx_search_path`] with pages of `per_page` transactions (at least 1): a host with little
+/// memory, such as a phone, asks for smaller pages.
+pub fn tx_search_page_path(from: u64, to: u64, page: u32, per_page: u32) -> String {
+    let per_page = per_page.max(1);
     format!(
-        "/tx_search?query=%22tx.height%3E%3D{from}%20AND%20tx.height%3C%3D{to}%22&per_page={TX_SEARCH_PER_PAGE}&page={page}&order_by=%22asc%22"
+        "/tx_search?query=%22tx.height%3E%3D{from}%20AND%20tx.height%3C%3D{to}%22&per_page={per_page}&page={page}&order_by=%22asc%22"
     )
 }
 
