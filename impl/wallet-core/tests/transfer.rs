@@ -539,6 +539,12 @@ fn a_store_belongs_to_the_account_that_first_used_it() {
     old.as_object_mut().unwrap().remove("account");
     let mut legacy = CoinStore::from_bytes(old.to_string().as_bytes()).unwrap();
     assert_eq!(legacy.account, None);
+    // Other keys cannot claim it: its coins do not open under them, and it stays unbound.
+    assert!(matches!(
+        legacy.check_account(&bob),
+        Err(Error::AccountMismatch)
+    ));
+    assert_eq!(legacy.account, None);
     legacy.check_account(&alice).unwrap();
     assert_eq!(legacy.account, Some(alice.address()));
 }

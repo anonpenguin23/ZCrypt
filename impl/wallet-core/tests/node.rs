@@ -76,7 +76,7 @@ fn leaves_are_64_byte_little_endian_limbs() {
 
 #[test]
 fn tx_search_page_is_bounded_to_one_transaction() {
-    // A mainnet transfer is up to 5.8 MB as JSON; a page must stay under 6 MB (bug-723).
+    // A mainnet transfer is up to 5.8 MB as JSON; a page must stay under 6 MB.
     assert_eq!(TX_SEARCH_PER_PAGE, 1);
     assert!(tx_search_path(1, 1_000, 1).contains("&per_page=1&"));
 }

@@ -335,13 +335,18 @@ impl CoinStore {
         }
     }
 
-    /// Binds an unbound store to `keys`' account, and refuses ([`Error::AccountMismatch`]) a store
+    /// Binds an unbound store to `keys`' account (when every coin it holds opens under them), and refuses ([`Error::AccountMismatch`]) a store
     /// bound to another one: a store holds one account's coins, so another phrase's keys must not
     /// scan into it or spend from it, whichever file the caller read it from.
     pub fn check_account(&mut self, keys: &Keys) -> Result<(), Error> {
         let address = keys.address();
         match &self.account {
+            // A store from before the binding holds some phrase's coins: only that phrase may
+            // claim it, so every coin it holds must open under these keys.
             None => {
+                if self.coins.iter().any(|c| c.coin(keys).is_err()) {
+                    return Err(Error::AccountMismatch);
+                }
                 self.account = Some(address);
                 Ok(())
             }
