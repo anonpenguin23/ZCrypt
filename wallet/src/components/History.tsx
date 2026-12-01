@@ -201,6 +201,8 @@ export default function History({ active, onChanged }: { active: boolean; onChan
   const [items, setItems] = useState<Tx[]>([]);
   // Finished deposits and withdrawals, placed among the rows below by time.
   const [flows, setFlows] = useState<FinishedFlow[]>([]);
+  // Coins that come over the token bridge, by ticker, with the token's name on Ethereum.
+  const [bridged, setBridged] = useState<Record<string, string>>({});
   // Which Bitcoin network the wallet is on: transaction links exist for mainnet only.
   const [btcNet, setBtcNet] = useState("");
   useEffect(() => {
@@ -244,6 +246,7 @@ export default function History({ active, onChanged }: { active: boolean; onChan
     // A coin from the token bridge keeps its name here after the balance went to zero.
     usdtInfo()
       .then((i) => {
+        setBridged(Object.fromEntries(i.tokens.map((t) => [t.ticker, t.symbol])));
         if (!i.asset_id) return;
         setTickers((t) => ({ ...t, [i.asset_id]: i.ticker }));
         setScales((t) => ({ ...t, [i.asset_id]: i.decimals }));
@@ -326,7 +329,19 @@ export default function History({ active, onChanged }: { active: boolean; onChan
 
   // One list, newest first. A finished transfer goes above the first row older than it; a
   // row with no time is older than anything that has one.
-  const merged: (Tx | FinishedFlow)[] = [...items];
+  // A deposit that arrived is one event with two records: the bridge's (the row with its
+  // stages and its Ethereum transaction) and the wallet's own credit, which the chain calls
+  // a settled escrow. Only the first is shown; each bridge row accounts for one credit.
+  const isBridgeCredit = (t: Tx) => t.kind === "escrow" && t.amount > 0 && !!bridged[unitOf(t.asset_id)];
+  const accounted = flows.map((f) => f.amount);
+  const shown = items.filter((t) => {
+    if (!isBridgeCredit(t)) return true;
+    const i = accounted.indexOf(`+${fmtAsset(t.amount, scales[t.asset_id] ?? t.decimals)} ${unitOf(t.asset_id)}`);
+    if (i < 0) return true;
+    accounted.splice(i, 1);
+    return false;
+  });
+  const merged: (Tx | FinishedFlow)[] = [...shown];
   for (const f of [...flows].sort((x, y) => x.when - y.when)) {
     const at = merged.findIndex((m) => ("node" in m ? m.when : (m.at ?? 0)) <= f.when);
     merged.splice(f.when > 0 && at >= 0 ? at : merged.length, 0, f);
@@ -363,11 +378,11 @@ export default function History({ active, onChanged }: { active: boolean; onChan
           return (
             <div className={`tx-card ${t.kind} ${r ? "expandable" : ""} ${isOpen ? "open" : ""}`} key={t.tx_id}>
               <div className="tx-row" onClick={() => r && setOpen(isOpen ? null : t.tx_id)}>
-                <span className="tx-icon">{iconOf(t)}</span>
+                <span className="tx-icon">{isBridgeCredit(t) ? "↓" : iconOf(t)}</span>
                 <div className="tx-body">
-                  <div className="tx-type">{t.kind}</div>
+                  <div className="tx-type">{isBridgeCredit(t) ? `${bridged[unitOf(t.asset_id)]} deposit` : t.kind}</div>
                   <div className="tx-meta">
-                    {btcTxOf(t) ? t.counterparty.replace(btcTxOf(t), `${btcTxOf(t).slice(0, 12)}…${btcTxOf(t).slice(-10)}`) : t.counterparty} · #{t.timestamp}
+                    {isBridgeCredit(t) ? `Arrived in this wallet as ${unitOf(t.asset_id)}` : btcTxOf(t) ? t.counterparty.replace(btcTxOf(t), `${btcTxOf(t).slice(0, 12)}…${btcTxOf(t).slice(-10)}`) : t.counterparty} · #{t.timestamp}
                     {btcTxOf(t) && btcNet === "bitcoin" && (
                       <button
                         className="flow-open"
