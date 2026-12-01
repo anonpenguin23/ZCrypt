@@ -23,10 +23,11 @@ void main() {
 
 /**
  * The slow fog behind the website, behind the wallet too. It is drawn at half resolution
- * and about 30 frames a second, stops while the window is hidden, and holds still for
- * people who ask for less motion. Without WebGL the plain dark ground shows instead.
+ * and about 30 frames a second (the phone asks for fewer, to go easy on the battery), stops
+ * while the window is hidden, and holds still for people who ask for less motion. Without WebGL the plain dark ground shows instead.
  */
-export default function Fog() {
+export default function Fog({ fps = 30 }: { fps?: number } = {}) {
+  const gap = 1000 / Math.max(1, fps) - 0.5;
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current;
@@ -75,7 +76,7 @@ export default function Fog() {
     let last = 0;
     const frame = (now: number) => {
       raf = requestAnimationFrame(frame);
-      if (document.hidden || now - last < 33) return;
+      if (document.hidden || now - last < gap) return;
       last = now;
       draw((now - t0) / 1000);
     };
@@ -90,6 +91,6 @@ export default function Fog() {
       cancelAnimationFrame(raf);
       removeEventListener("resize", onResize);
     };
-  }, []);
+  }, [gap]);
   return <canvas ref={ref} className="fog" aria-hidden="true" />;
 }
