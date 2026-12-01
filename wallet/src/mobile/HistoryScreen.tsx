@@ -70,6 +70,8 @@ export default function HistoryScreen({ active, refreshTick }: { active: boolean
   const [page, setPage] = useState(0);
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [tickers, setTickers] = useState<Record<string, string>>({});
+  // The scale of each asset held now: a row written before the wallet knew an asset carries a guess.
+  const [scales, setScales] = useState<Record<string, number>>({});
   const [open, setOpen] = useState<Tx | null>(null);
   const [verdict, setVerdict] = useState<Verdict | null>(null);
   const [checking, setChecking] = useState(false);
@@ -82,7 +84,10 @@ export default function HistoryScreen({ active, refreshTick }: { active: boolean
       .catch(() => {});
     call<Receipt[]>("list_receipts").then(setReceipts).catch(() => {});
     call<HeldAsset[]>("held_assets")
-      .then((a) => setTickers(Object.fromEntries(a.map((x) => [x.asset_id, x.ticker]))))
+      .then((a) => {
+        setTickers(Object.fromEntries(a.map((x) => [x.asset_id, x.ticker])));
+        setScales(Object.fromEntries(a.map((x) => [x.asset_id, x.decimals])));
+      })
       .catch(() => {});
   }, []);
   useEffect(() => {
@@ -155,7 +160,7 @@ export default function HistoryScreen({ active, refreshTick }: { active: boolean
                 </div>
                 <div className="end m-num">
                   <div className="primary" style={{ color: pos ? "var(--ok)" : "var(--text)" }}>
-                    {pos ? "+" : "−"}{fmtAsset(Math.abs(t.amount), t.decimals)}
+                    {pos ? "+" : "−"}{fmtAsset(Math.abs(t.amount), scales[t.asset_id] ?? t.decimals)}
                   </div>
                   <div className="secondary">{unit(t.asset_id)}</div>
                 </div>
@@ -180,7 +185,7 @@ export default function HistoryScreen({ active, refreshTick }: { active: boolean
       <Sheet open={open !== null} onClose={() => setOpen(null)} title={open ? LABEL[open.kind] ?? open.kind : ""}>
         {open && (
           <>
-            <div className="m-kv"><span>Amount</span><span className="m-num">{open.amount >= 0 ? "+" : "−"}{fmtAsset(Math.abs(open.amount), open.decimals)} {unit(open.asset_id)}</span></div>
+            <div className="m-kv"><span>Amount</span><span className="m-num">{open.amount >= 0 ? "+" : "−"}{fmtAsset(Math.abs(open.amount), scales[open.asset_id] ?? open.decimals)} {unit(open.asset_id)}</span></div>
             <div className="m-kv"><span>When</span><span className="m-num">{whenFull(open.at)}</span></div>
             <div className="m-kv"><span>Detail</span><span style={{ textAlign: "right", maxWidth: "60%", wordBreak: "break-word" }}>{open.counterparty || "—"}</span></div>
             <div className="m-kv"><span>Status</span><span style={{ color: "var(--ok)" }}>{open.status}</span></div>

@@ -2444,7 +2444,19 @@ async fn claim_bearer(token: String, state: State<'_, AppState>) -> R<Received> 
 
 #[tauri::command]
 async fn get_history(state: State<'_, AppState>) -> R<Vec<HistItem>> {
-    with_wallet(&state, |w| Ok(w.history.clone())).and_then(ok)
+    with_wallet(&state, |w| {
+        // A row keeps the scale that was known when it was written. A coin of an asset the
+        // wallet had not yet asked the registry about was written with the default of 8
+        // (zUSDT has 6, so 50 showed as 0.5): what the registry has said since wins.
+        let mut rows = w.history.clone();
+        for row in &mut rows {
+            if let Some((_, d)) = w.asset_meta.get(&row.asset_id) {
+                row.decimals = *d;
+            }
+        }
+        Ok(rows)
+    })
+    .and_then(ok)
 }
 
 fn limbs_hex(limbs: &[u64]) -> String {
