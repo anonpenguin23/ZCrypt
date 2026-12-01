@@ -6,10 +6,16 @@ import {
   fmtAsset,
   HeldAsset,
   openCoinShare,
+  openExternal,
   saveFile,
   SHARE_CHANNELS,
   ShareChannel,
+  usdtInfo,
 } from "../lib/api";
+import BridgeActivity, { type FinishedFlow } from "./BridgeActivity";
+
+/** The Bitcoin transaction a zBTC to BTC row names in full, or "". */
+const btcTxOf = (t: { counterparty: string }) => (t.counterparty.startsWith("zBTC→BTC") ? (t.counterparty.match(/\b[0-9a-f]{64}\b/)?.[0] ?? "") : "");
 
 interface Tx {
   tx_id: string;
@@ -17,6 +23,8 @@ interface Tx {
   amount: number; // base units
   counterparty: string;
   timestamp: number;
+  /** Unix seconds, or 0 on a row written before the wallet kept the time. */
+  at?: number;
   status: string;
   asset_id: string; // "0" = ZCRYPT
   decimals: number; // ZCRYPT = 6, shielded assets = 8
@@ -143,7 +151,7 @@ function UnsentCoin({ sx, onSaved }: { sx: PendingSecret; onSaved: (id: number) 
   return (
     <div className="tx-card secret">
       <div className="secret-top">
-        <span className="tx-icon">{fileKind === "note" ? "🕶️" : "💠"}</span>
+        <span className="tx-icon">{fileKind === "note" ? "◆" : "◆"}</span>
         <div className="tx-body">
           <div className="tx-type">{title}</div>
           <div className="tx-meta">{secretMeta(sx.label)}</div>
@@ -151,10 +159,10 @@ function UnsentCoin({ sx, onSaved }: { sx: PendingSecret; onSaved: (id: number) 
       </div>
       <div className="secret-actions">
         <button className="copy-btn" disabled={!!busy} onClick={copyCoin}>
-          ⧉ Copy
+          Copy
         </button>
         <button className="copy-btn" disabled={!!busy} onClick={save}>
-          {busy === "save" ? "Saving…" : "💾 Save"}
+          {busy === "save" ? "Saving…" : "Save"}
         </button>
         {SHARE_CHANNELS.map((c) => (
           <button key={c.id} className="copy-btn" disabled={!!busy} onClick={() => share(c.id)}>
@@ -168,28 +176,41 @@ function UnsentCoin({ sx, onSaved }: { sx: PendingSecret; onSaved: (id: number) 
 }
 
 const ICON: Record<string, string> = {
-  receive: "📥",
-  send: "📤",
-  mint: "💎",
-  bearer: "💠",
-  fund: "🪙",
-  reward: "🏆",
+  receive: "↓",
+  send: "↑",
+  mint: "+",
+  bearer: "◆",
+  fund: "+",
+  reward: "✦",
   shield: "₿",
   redeem: "₿",
-  fee: "🧾",
-  swap: "🔁",
-  escrow: "🔓",
+  fee: "·",
+  swap: "⇄",
+  escrow: "◇",
 };
+/** The Bitcoin mark is for Bitcoin rows only: a token going out to Ethereum is a plain withdrawal. */
+const iconOf = (t: { kind: string; counterparty: string }) =>
+  (t.kind === "redeem" || t.kind === "shield") && !/BTC/.test(t.counterparty) ? (t.kind === "redeem" ? "↑" : "↓") : ICON[t.kind] || "•";
 
 /**
  * One list. Every row is the event; a row that produced a payment receipt opens to show it,
  * with copy, save and an on-chain check. To check a receipt someone else sent you, paste it
  * under Receive.
  */
-export default function History({ active }: { active: boolean }) {
+export default function History({ active, onChanged }: { active: boolean; onChanged?: (msg: string) => void }) {
   const [items, setItems] = useState<Tx[]>([]);
+  // Finished deposits and withdrawals, placed among the rows below by time.
+  const [flows, setFlows] = useState<FinishedFlow[]>([]);
+  // Which Bitcoin network the wallet is on: transaction links exist for mainnet only.
+  const [btcNet, setBtcNet] = useState("");
+  useEffect(() => {
+    call<{ network: string }>("btc_received").then((b) => setBtcNet(b.network)).catch(() => {});
+  }, []);
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [tickers, setTickers] = useState<Record<string, string>>({});
+  // The scale of each coin as the chain has it. A row written before the wallet knew a
+  // coin's scale carries a guess, so the row's own number is only the fallback.
+  const [scales, setScales] = useState<Record<string, number>>({});
   const [open, setOpen] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [saved, setSaved] = useState<Record<string, string>>({});
@@ -199,7 +220,11 @@ export default function History({ active }: { active: boolean }) {
   const savedIds = useRef(new Set<number>());
 
   const load = useCallback(() => {
-    call<Tx[]>("get_history").then(setItems).catch(() => {});
+    // An empty received coin is a filler output of the wallet's own transfer, not a payment
+    // (older wallets logged them): it is not shown.
+    call<Tx[]>("get_history")
+      .then((l) => setItems(l.filter((t) => !(t.kind === "receive" && t.amount === 0))))
+      .catch(() => {});
     call<Receipt[]>("list_receipts").then(setReceipts).catch(() => {});
     call<PendingSecret[]>("list_pending_secrets")
       .then((list) => setSecrets(list.filter((s) => !savedIds.current.has(s.id))))
@@ -207,8 +232,21 @@ export default function History({ active }: { active: boolean }) {
     call<HeldAsset[]>("held_assets")
       .then((assets) => {
         const m: Record<string, string> = {};
-        for (const a of assets) m[a.asset_id] = a.ticker;
-        setTickers(m);
+        const d: Record<string, number> = {};
+        for (const a of assets) {
+          m[a.asset_id] = a.ticker;
+          d[a.asset_id] = a.decimals;
+        }
+        setTickers((t) => ({ ...t, ...m }));
+        setScales((t) => ({ ...t, ...d }));
+      })
+      .catch(() => {});
+    // A coin from the token bridge keeps its name here after the balance went to zero.
+    usdtInfo()
+      .then((i) => {
+        if (!i.asset_id) return;
+        setTickers((t) => ({ ...t, [i.asset_id]: i.ticker }));
+        setScales((t) => ({ ...t, [i.asset_id]: i.decimals }));
       })
       .catch(() => {});
   }, []);
@@ -286,9 +324,18 @@ export default function History({ active }: { active: boolean }) {
 
   const unsent = [...secrets].reverse();
 
+  // One list, newest first. A finished transfer goes above the first row older than it; a
+  // row with no time is older than anything that has one.
+  const merged: (Tx | FinishedFlow)[] = [...items];
+  for (const f of [...flows].sort((x, y) => x.when - y.when)) {
+    const at = merged.findIndex((m) => ("node" in m ? m.when : (m.at ?? 0)) <= f.when);
+    merged.splice(f.when > 0 && at >= 0 ? at : merged.length, 0, f);
+  }
+
   return (
     <div>
-      <h2 className="view-title">📋 History</h2>
+      <h2 className="view-title">History</h2>
+      <BridgeActivity active={active} onChanged={onChanged} onFinished={setFlows} />
       {unsent.length > 0 && (
         <div className="unsent">
           <h3>Still on this computer</h3>
@@ -305,23 +352,41 @@ export default function History({ active }: { active: boolean }) {
           ))}
         </div>
       )}
-      {items.length === 0 ? (
-        <div className="empty">{unsent.length ? "No other transactions yet" : "📭 No transactions yet"}</div>
+      {items.length === 0 && flows.length === 0 ? (
+        <div className="empty">{unsent.length ? "No other transactions yet" : "No transactions yet"}</div>
       ) : (
-        items.map((t) => {
+        merged.map((m) => {
+          if ("node" in m) return <div className="flow flow-inline" key={m.key}>{m.node}</div>;
+          const t = m;
           const r = receiptFor.get(t.tx_id);
           const isOpen = open === t.tx_id;
           return (
             <div className={`tx-card ${t.kind} ${r ? "expandable" : ""} ${isOpen ? "open" : ""}`} key={t.tx_id}>
               <div className="tx-row" onClick={() => r && setOpen(isOpen ? null : t.tx_id)}>
-                <span className="tx-icon">{ICON[t.kind] || "•"}</span>
+                <span className="tx-icon">{iconOf(t)}</span>
                 <div className="tx-body">
                   <div className="tx-type">{t.kind}</div>
-                  <div className="tx-meta">{t.counterparty} · #{t.timestamp}</div>
+                  <div className="tx-meta">
+                    {btcTxOf(t) ? t.counterparty.replace(btcTxOf(t), `${btcTxOf(t).slice(0, 12)}…${btcTxOf(t).slice(-10)}`) : t.counterparty} · #{t.timestamp}
+                    {btcTxOf(t) && btcNet === "bitcoin" && (
+                      <button
+                        className="flow-open"
+                        type="button"
+                        style={{ marginLeft: "0.5rem" }}
+                        title="Opens mempool.space in your browser"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void openExternal(`https://mempool.space/tx/${btcTxOf(t)}`).catch(() => {});
+                        }}
+                      >
+                        View on mempool.space ↗
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className={`tx-amount ${t.amount >= 0 ? "pos" : "neg"}`}>
                   {t.amount >= 0 ? "+" : "−"}
-                  {fmtAsset(Math.abs(t.amount), t.decimals)}
+                  {fmtAsset(Math.abs(t.amount), scales[t.asset_id] ?? t.decimals)}
                   <span style={{ fontSize: "0.7em", opacity: 0.7, marginLeft: "0.3em" }}>{unitOf(t.asset_id)}</span>
                 </div>
                 <span className="pill">✓ {t.status}</span>
@@ -330,7 +395,7 @@ export default function History({ active }: { active: boolean }) {
               {r && isOpen && (
                 <div className="tx-detail">
                   <div style={{ fontSize: "0.8rem", color: "var(--color-text-dim)", fontWeight: "bold" }}>
-                    🧾 {RECEIPT_KIND[r.kind] || r.kind} receipt
+                    {RECEIPT_KIND[r.kind] || r.kind} receipt
                   </div>
                   <div style={{ fontSize: "0.8rem", opacity: 0.75, margin: "0.3rem 0 0.6rem" }}>{RECEIPT_NOTE[r.kind]}</div>
                   <div className="mono-box">{r.text}</div>
@@ -343,7 +408,7 @@ export default function History({ active }: { active: boolean }) {
                         setTimeout(() => setCopied((c) => (c === r.id ? null : c)), 1500);
                       }}
                     >
-                      {copied === r.id ? "✓ Copied (clears in 60 s)" : "⧉ Copy receipt"}
+                      {copied === r.id ? "✓ Copied (clears in 60 s)" : "Copy receipt"}
                     </button>
                     <button
                       className="copy-btn"
@@ -356,7 +421,7 @@ export default function History({ active }: { active: boolean }) {
                         }
                       }}
                     >
-                      💾 Save file
+                      Save file
                     </button>
                     <button className="copy-btn" disabled={checking === r.id} onClick={() => check(r.id)}>
                       {checking === r.id ? "Checking…" : "Check on chain"}

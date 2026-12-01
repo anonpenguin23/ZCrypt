@@ -59,6 +59,9 @@ services:
       USDT_PAYOUT_WINDOW_SECS: ${USDT_PAYOUT_WINDOW_SECS:-21600}
       USDT_ETH_START_BLOCK: ${USDT_ETH_START_BLOCK:-}
       USDT_ZC_START: ${USDT_ZC_START:-0}
+      # Seconds between two looks at Ethereum and ZCrypt. Every look costs requests at the
+      # Ethereum provider: raise it when a metered plan runs out of its daily allowance.
+      USDT_POLL_SECS: ${USDT_POLL_SECS:-5}
     ports:
       - "127.0.0.1:8790:8790"
     volumes:

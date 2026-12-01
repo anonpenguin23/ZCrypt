@@ -238,8 +238,18 @@ struct RewardKey {
     legacy: bool,
 }
 
-/// Sentinel index the block scanner uses for the main account's legacy reward address.
+/// Sentinel index the block scanner uses for the main account's legacy reward address,
+/// and for an escrow whose coin goes to the main account (a token bridge deposit is minted
+/// to the wallet's main address, which has no HD index).
 const LEGACY_IDX: u32 = u32::MAX;
+
+/// The scan account an escrow record's index names: the main account for [`LEGACY_IDX`].
+fn escrow_account(keys: &ScanKeys, index: u32) -> Option<&Account> {
+    if index == LEGACY_IDX {
+        return keys.accounts.first().map(|(_, a)| a);
+    }
+    keys.accounts.iter().find(|(i, _)| *i == Some(index)).map(|(_, a)| a)
+}
 
 /// An HTLC escrow one of our keys is party to, recorded from the chain so the coin a
 /// claim or an expiry re-materializes can be reconstructed locally (no node query).
@@ -293,6 +303,9 @@ struct PendingDeposit {
     /// Wallet clock when recorded (display only).
     #[serde(default)]
     started: u64,
+    /// When it was started (unix seconds; 0 on records written before this field existed).
+    #[serde(default)]
+    started_at: u64,
     /// The chain reserve key (hex, 33 bytes) the HTLC pays. Persisted at funding so resume
     /// and refund rebuild the EXACT funded script even after the operator rotates keys
     /// (wallet H1). Empty on records written before this field existed.
@@ -424,6 +437,14 @@ struct PendingRedeemRec {
     /// Next ZC height the escrow-id recovery scan reads (see `recover_redeem_escrow_id`).
     #[serde(default)]
     id_scan_cursor: i64,
+    /// The Bitcoin address the BTC is paid to when the user sent zBTC to one (Send). `None`
+    /// pays a fresh address of this wallet. A record rebuilt from the seed has none.
+    #[serde(default)]
+    payout_to: Option<String>,
+    /// The locktime of the bridge's Bitcoin lock, once it was found: later passes look at
+    /// that one address instead of searching for it again.
+    #[serde(default)]
+    btc_locktime: Option<u32>,
 }
 
 /// A secret the wallet must hand to the user and that lives NOWHERE else (a bearer token, a
@@ -481,6 +502,8 @@ struct Wallet {
     pending_redeems: Vec<PendingRedeemRec>,
     /// zUSDT to USDT withdrawals, in flight and finished (see `usdt.rs`).
     usdt_redeems: Vec<usdt::UsdtRedeemRec>,
+    /// Payments seen at the Bitcoin deposit address (see `btc_received`).
+    btc_payments: Vec<BtcPaymentRec>,
     pending_swaps: Vec<PendingSwap>,
     pending_secrets: Vec<PendingSecret>,
     next_secret_id: u64,
@@ -510,6 +533,7 @@ impl Wallet {
             pending_deposits: vec![],
             pending_redeems: vec![],
             usdt_redeems: vec![],
+            btc_payments: vec![],
             pending_swaps: vec![],
             pending_secrets: vec![],
             next_secret_id: 1,
@@ -700,14 +724,33 @@ impl Wallet {
 }
 
 /// Update a redeem's history row once its BTC was claimed (wallet L10).
-fn mark_redeem_claimed(w: &mut Wallet, index: u32, txid: &str) {
+fn mark_redeem_claimed(w: &mut Wallet, index: u32, txid: &str, figures: Option<(u64, u64)>) {
     let hist_id = w.pending_redeems.iter().find(|r| r.index == index).map(|r| r.hist_id.clone()).unwrap_or_default();
     if hist_id.is_empty() {
         return;
     }
+    let btc = |sats: u64| format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
     if let Some(h) = w.history.iter_mut().find(|h| h.tx_id == hist_id) {
-        h.counterparty = format!("zBTC→BTC (BTC claimed {})", short(txid));
+        h.counterparty = match figures {
+            Some((received, fee)) => format!(
+                "zBTC→BTC: {} BTC arrived, {} BTC was the Bitcoin network fee ({txid})",
+                btc(received),
+                btc(fee)
+            ),
+            // The whole id, so the History row can link to it.
+            None => format!("zBTC→BTC (BTC paid out in {txid})"),
+        };
     }
+}
+
+/// What a payout transaction delivered and what Bitcoin's miners took from it, in sats
+/// (received, fee), read from the Esplora server. None when it cannot be read.
+fn payout_figures(state: &State<AppState>, txid: &str) -> Option<(u64, u64)> {
+    let sc = selfcustody_wallet(state, 0).ok()??;
+    let j = sc.esplora.tx_json(txid).ok()?;
+    let fee = j["fee"].as_u64()?;
+    let received = j["vout"].as_array()?.iter().filter_map(|o| o["value"].as_u64()).sum();
+    Some((received, fee))
 }
 
 // Set only on the bridge-worker thread for the duration of a settle tick. UI commands
@@ -1122,6 +1165,8 @@ struct PersistState {
     #[serde(default)]
     usdt_redeems: Vec<usdt::UsdtRedeemRec>,
     #[serde(default)]
+    btc_payments: Vec<BtcPaymentRec>,
+    #[serde(default)]
     pending_swaps: Vec<PendingSwap>,
     #[serde(default)]
     pending_secrets: Vec<PendingSecret>,
@@ -1173,6 +1218,7 @@ fn save_state(w: &Wallet, dir: &str) -> Result<(), String> {
         pending_deposits: w.pending_deposits.clone(),
         pending_redeems: w.pending_redeems.clone(),
         usdt_redeems: w.usdt_redeems.clone(),
+        btc_payments: w.btc_payments.clone(),
         pending_swaps: w.pending_swaps.clone(),
         pending_secrets: w.pending_secrets.clone(),
         next_secret_id: w.next_secret_id,
@@ -1262,6 +1308,7 @@ fn load_state(w: &mut Wallet, dir: &str) {
     w.pending_deposits = ps.pending_deposits;
     w.pending_redeems = ps.pending_redeems;
     w.usdt_redeems = ps.usdt_redeems;
+    w.btc_payments = ps.btc_payments;
     w.pending_swaps = ps.pending_swaps;
     w.pending_secrets = ps.pending_secrets;
     w.next_secret_id = ps.next_secret_id.max(w.pending_secrets.iter().map(|p| p.id + 1).max().unwrap_or(1));
@@ -2713,6 +2760,11 @@ struct Settings {
     /// or route over Tor.
     #[serde(default = "default_esplora_url")]
     esplora_url: String,
+    /// Ethereum nodes of the owner's choosing, for the token bridge (USDT and the like).
+    /// Empty means the built-in list. Two of them must answer alike before anything about
+    /// the bridge is believed, so a list needs at least two, unless they are on this machine.
+    #[serde(default)]
+    eth_rpcs: Vec<String>,
     /// Route node RPC through a local Tor SOCKS proxy. Off by default so a fresh install
     /// talks to the public node without a Tor daemon; when on and the node is not
     /// localhost, RPC goes via SOCKS so the wallet's IP and query pattern stay hidden.
@@ -2789,6 +2841,7 @@ impl Default for Settings {
             btc_network: default_btc_network(),
             btc_selfcustody: default_btc_selfcustody(),
             esplora_url: default_esplora_url(),
+            eth_rpcs: Vec::new(),
             tor_enabled: default_tor_enabled(),
             tor_proxy: default_tor_proxy(),
             broadcast_jitter: true,
@@ -3351,6 +3404,14 @@ async fn save_settings(settings: Settings, state: State<'_, AppState>) -> R<bool
     check_esplora_policy(&settings)?;
     if !settings.sale_url.trim().is_empty() {
         chain::check_node_url(settings.sale_url.trim()).map_err(|e| format!("sale desk URL: {e}"))?;
+    }
+    let mut settings = settings;
+    settings.eth_rpcs = settings.eth_rpcs.iter().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect();
+    for u in &settings.eth_rpcs {
+        chain::check_node_url(u).map_err(|e| format!("Ethereum server {u}: {e}"))?;
+    }
+    if settings.eth_rpcs.len() == 1 && !chain::is_loopback_url(&settings.eth_rpcs[0]) {
+        return Err("Give at least two Ethereum servers, or none to use the built-in ones. Two must agree before the wallet believes what they say about the bridge.".into());
     }
     let dir = state.data_dir.lock().unwrap().clone();
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
@@ -4782,7 +4843,7 @@ fn stamp_opening(
     opened: &mut std::collections::HashMap<(String, String), Coin>,
 ) {
     let Some(note) = note else { return };
-    let Some((_, acct)) = keys.accounts.iter().find(|(i, _)| *i == Some(rec.index)) else { return };
+    let Some(acct) = escrow_account(keys, rec.index) else { return };
     let Some(coin) = coin_from_note(acct, note) else { return };
     rec.blind_hex = blind_to_hex(&coin.blind);
     opened.insert((rec.id_hex.clone(), rec.role.clone()), coin);
@@ -5005,7 +5066,10 @@ fn scan_pass(
                         if pl.len() >= 120 {
                             let claim_pk: [u8; 64] = pl[56..120].try_into().unwrap();
                             if let Some(&i) = keys.by_pk.get(&claim_pk) {
-                                if let Some(idx) = pk_at(i) {
+                                // The main account (position 0) has no HD index: a token
+                                // bridge deposit is minted to it. Random-seed accounts are
+                                // never the claimer of a mint.
+                                if let Some(idx) = pk_at(i).or((i == 0).then_some(LEGACY_IDX)) {
                                     let asset = u64::from_le_bytes(pl[0..8].try_into().unwrap());
                                     let value = u64::from_le_bytes(pl[8..16].try_into().unwrap());
                                     let mut lock = [0u8; 32];
@@ -5029,7 +5093,7 @@ fn scan_pass(
                                         blind_hex: String::new(),
                                     };
                                     stamp_opening(&mut rec, keys, note.as_deref(), &mut opened);
-                                    seen_idx(&mut out, Some(idx));
+                                    seen_idx(&mut out, pk_at(i));
                                     record_escrow(&mut escrows, &mut out.escrows, rec);
                                 }
                             }
@@ -5110,9 +5174,7 @@ fn scan_pass(
                         let coin = if let Some(coin) = from_note {
                             Some(coin)
                         } else if let Some(blind) = blind_from_hex(&rec.blind_hex) {
-                            keys.accounts.iter().find(|(i, _)| *i == Some(rec.index)).map(|(_, acct)| {
-                                acct.htlc_coin(settled_value(rec.value, rec.spv), rec.asset_id, blind)
-                            })
+                            escrow_account(keys, rec.index).map(|acct| acct.htlc_coin(settled_value(rec.value, rec.spv), rec.asset_id, blind))
                         } else {
                             None
                         };
@@ -5224,6 +5286,8 @@ fn reconcile_escrow_states(state: &State<AppState>, url: &str) -> Vec<String> {
                     burn_error: None,
                     claim_error: None,
                     id_scan_cursor: 0,
+                    payout_to: None,
+                    btc_locktime: None,
                 });
                 notes.push(format!("rebuilt the redeem record for burn escrow {} from the seed", short(&e.id_hex)));
                 Ok(())
@@ -5238,9 +5302,15 @@ fn reconcile_escrow_states(state: &State<AppState>, url: &str) -> Vec<String> {
         let _ = with_wallet(state, |w| {
             let mut did_credit = false;
             if credit {
-                let acct = w.key_at(e.index);
+                let derived;
+                let acct: &Account = if e.index == LEGACY_IDX {
+                    &w.account
+                } else {
+                    derived = w.key_at(e.index);
+                    &derived
+                };
                 let built = if !enc_note.is_empty() {
-                    coin_from_note(&acct, &enc_note)
+                    coin_from_note(acct, &enc_note)
                 } else {
                     blind_from_hex(&e.blind_hex).map(|b| acct.htlc_coin(settled_value(e.value, e.spv), e.asset_id, b))
                 };
@@ -5755,7 +5825,9 @@ fn scan_onchain_inner(state: State<AppState>) -> R<usize> {
                     found += 1;
                     // A coin from an internal reshaping self-transfer is credited but NOT
                     // logged: it is plumbing, not a real incoming payment.
-                    if !w.hist_suppress.remove(&com) {
+                    // Nor is an empty coin: every transfer has three outputs, and the ones it
+                    // does not need are value-0 fillers that come back to the sender.
+                    if !w.hist_suppress.remove(&com) && v > 0 {
                         let label = match kind {
                             "reward" => "staking reward",
                             "fee" => "bridge fee",
@@ -9198,6 +9270,109 @@ fn btc_wallet_snapshot(state: &State<AppState>) -> BtcWallet {
     }
 }
 
+/// One payment that reached the wallet's Bitcoin deposit address, as the wallet keeps it:
+/// once seen it is shown from here, without asking the Bitcoin server again.
+#[derive(Clone, Serialize, Deserialize)]
+struct BtcPaymentRec {
+    txid: String,
+    vout: u32,
+    sats: u64,
+    /// The block it confirmed in, once it has.
+    #[serde(default)]
+    block_height: Option<u64>,
+    /// When this wallet first saw it (unix seconds).
+    first_seen: u64,
+    /// It is no longer at the address: it was turned into zBTC or sent on.
+    #[serde(default)]
+    spent: bool,
+}
+
+#[derive(Serialize)]
+struct BtcReceived {
+    address: String,
+    /// "bitcoin", "signet", "testnet" or "regtest".
+    network: String,
+    payments: Vec<BtcPaymentRec>,
+    /// Why the last look at the Bitcoin server failed, or empty.
+    error: String,
+}
+
+/// When the Bitcoin server was last asked about the deposit address, and how long to leave
+/// it alone after that (longer after it refused for asking too often).
+static BTC_SEEN_NEXT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static BTC_SEEN_ERROR: Mutex<String> = Mutex::new(String::new());
+
+/// Bitcoin that has reached the wallet's deposit address. The answer comes from the
+/// wallet's own record. The Bitcoin server is asked for anything new at most once a
+/// minute (one request, about this one address), and after a refusal not for five
+/// minutes; what it reports is written into the wallet, so a payment is fetched once.
+#[tauri::command]
+async fn btc_received(state: State<'_, AppState>) -> R<BtcReceived> {
+    let dir = state.data_dir.lock().unwrap().clone();
+    let s = bridge_settings(&dir)?;
+    let Some(sc) = selfcustody_wallet(&state, 0)? else {
+        return ok(BtcReceived { address: String::new(), network: s.btc_network.clone(), payments: vec![], error: String::new() });
+    };
+    let address = sc.receive_address()?.to_string();
+    let due = {
+        let mut next = BTC_SEEN_NEXT.lock().unwrap();
+        let due = next.is_none_or(|t| std::time::Instant::now() >= t);
+        if due {
+            *next = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        }
+        due
+    };
+    if due {
+        match sc.esplora.address_utxos(&address) {
+            Ok(utxos) => {
+                BTC_SEEN_ERROR.lock().unwrap().clear();
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let changed = |w: &Wallet| {
+                    utxos.iter().any(|u| !w.btc_payments.iter().any(|p| p.txid == u.txid && p.vout == u.vout && p.block_height == u.block_height.filter(|_| u.confirmed) && !p.spent))
+                        || w.btc_payments.iter().any(|p| !p.spent && !utxos.iter().any(|u| u.txid == p.txid && u.vout == p.vout))
+                };
+                // Only a change is written: a look that finds nothing new saves nothing.
+                if state.wallet.lock().unwrap().as_ref().is_some_and(changed) {
+                    with_wallet(&state, |w| {
+                        for u in &utxos {
+                            let height = u.block_height.filter(|_| u.confirmed);
+                            match w.btc_payments.iter_mut().find(|p| p.txid == u.txid && p.vout == u.vout) {
+                                Some(p) => {
+                                    p.block_height = height;
+                                    p.spent = false;
+                                }
+                                None => w.btc_payments.push(BtcPaymentRec { txid: u.txid.clone(), vout: u.vout, sats: u.value, block_height: height, first_seen: now, spent: false }),
+                            }
+                        }
+                        for p in w.btc_payments.iter_mut() {
+                            if !utxos.iter().any(|u| u.txid == p.txid && u.vout == p.vout) {
+                                p.spent = true;
+                            }
+                        }
+                        // A payment that never confirmed and is gone was replaced or dropped.
+                        w.btc_payments.retain(|p| !(p.spent && p.block_height.is_none()));
+                        eprintln!("[wallet] bitcoin payments at {address}: {} kept in the wallet", w.btc_payments.len());
+                        if w.btc_payments.len() > 200 {
+                            let cut = w.btc_payments.len() - 200;
+                            w.btc_payments.drain(..cut);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Err(e) => {
+                eprintln!("[wallet] bitcoin check of {address} failed: {e}");
+                if e.contains("429") {
+                    *BTC_SEEN_NEXT.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(300));
+                }
+                *BTC_SEEN_ERROR.lock().unwrap() = e;
+            }
+        }
+    }
+    let payments = state.wallet.lock().unwrap().as_ref().map(|w| w.btc_payments.clone()).ok_or("wallet is locked")?;
+    ok(BtcReceived { address, network: s.btc_network.clone(), payments, error: BTC_SEEN_ERROR.lock().unwrap().clone() })
+}
+
 /// Withdraw real BTC from your wallet to an external Bitcoin address.
 /// A Bitcoin send quote for the UI: what reaches the destination, what the network takes,
 /// and the rate it was priced at. `amount_sats` is the amount the caller asked for, or, from
@@ -9685,7 +9860,17 @@ struct PendingDepositView {
     funded: bool,
     refund_txid: Option<String>,
     started: u64,
+    started_at: u64,
+    /// The Bitcoin transaction that locked the BTC, once sent.
+    funding_txid: Option<String>,
+    /// Confirmations the lock has and needs, while this run of the wallet is counting them.
+    confs: Option<(u32, u32)>,
+    /// The lock's deadline has passed on Bitcoin, so the BTC can be taken back.
+    refundable: bool,
 }
+
+/// Confirmations of each deposit's lock (have, need), as the running conversion counts them.
+static DEPOSIT_CONFS: Mutex<Option<std::collections::HashMap<u32, (u32, u32)>>> = Mutex::new(None);
 
 /// The wallet's in-flight BTC→zBTC deposits (for the Bridge tab's pending list).
 #[tauri::command]
@@ -9703,6 +9888,10 @@ async fn list_pending_deposits(state: State<'_, AppState>) -> R<Vec<PendingDepos
             funded: p.funding.is_some(),
             refund_txid: p.refund_txid.clone(),
             started: p.started,
+            started_at: p.started_at,
+            funding_txid: p.funding.as_ref().map(|f| f.0.clone()),
+            confs: DEPOSIT_CONFS.lock().unwrap().as_ref().and_then(|m| m.get(&p.index).copied()),
+            refundable: p.btc_locktime > 0 && zcrypt_bridge::esplora::last_known_tip() >= p.btc_locktime as u64,
         })
         .collect())
 }
@@ -9946,6 +10135,7 @@ fn swap_shield_btc_impl(
             asset_id: asset,
             btc_tip,
             started: w.clock,
+            started_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             reserve_pk_hex: hex::encode(reserve_bytes),
             btc_locktime,
             funding: None,
@@ -9992,6 +10182,7 @@ fn swap_shield_btc_impl(
     })?;
     progress(20, "Funding broadcast; waiting for Bitcoin confirmations…");
     let on_conf = |have: u32, need: u32| {
+        DEPOSIT_CONFS.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(idx, (have, need));
         progress(20 + (18 * have / need.max(1)) as u8, &bswap::confirmation_phase(have, need));
     };
     if let Err(e) = alice_bk.confirm_with(&utxo.outpoint.txid, &on_conf) {
@@ -10056,15 +10247,18 @@ async fn bridge_mature(state: State<'_, AppState>) -> R<String> {
 /// self-contained atomic swap. Returns the zBTC actually redeemed (which may be a hair
 /// under the request, since every round burns a 0.0001 zBTC fee).
 #[tauri::command]
-async fn swap_redeem_btc(btc: String, window: tauri::Window, state: State<'_, AppState>) -> R<u64> {
+async fn swap_redeem_btc(btc: String, to: Option<String>, window: tauri::Window, state: State<'_, AppState>) -> R<u64> {
     let progress = |pct: u8, phase: &str| {
         let _ = window.emit("swap-progress", serde_json::json!({ "percent": pct, "phase": phase }));
     };
-    swap_redeem_btc_impl(&btc, &progress, &state).and_then(ok)
+    let to = to.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+    swap_redeem_btc_impl(&btc, to.as_deref(), &progress, &state).and_then(ok)
 }
 
 /// The redeem flow without the Tauri window (the live test drives it directly).
-fn swap_redeem_btc_impl(btc: &str, progress: &dyn Fn(u8, &str), state: &State<AppState>) -> Result<u64, String> {
+/// `payout_to`: a Bitcoin address to pay the BTC to (a zBTC send to a Bitcoin address), or
+/// `None` for a fresh address of this wallet.
+fn swap_redeem_btc_impl(btc: &str, payout_to: Option<&str>, progress: &dyn Fn(u8, &str), state: &State<AppState>) -> Result<u64, String> {
     let want_total = parse_decimal_units(btc, 8)?;
     if want_total == 0 {
         return Err("enter a zBTC amount to redeem".to_string());
@@ -10078,6 +10272,10 @@ fn swap_redeem_btc_impl(btc: &str, progress: &dyn Fn(u8, &str), state: &State<Ap
     let zc = zc_client(state)?;
     let asset = zbtc_asset(&zc)?;
     let net = alice_bk.network();
+    // A wrong address is refused before anything is burned.
+    if let Some(a) = payout_to {
+        zcrypt_bridge::parse_address(a, net).map_err(|e| format!("that is not a Bitcoin address for this network: {e}"))?;
+    }
     let zc_tip_now = zc.height()?;
     // M11: everything that could leave zBTC burned with nobody to pay BTC is checked BEFORE
     // the burn: an operator reserve key must exist on-chain, the amount must be one the
@@ -10155,6 +10353,8 @@ fn swap_redeem_btc_impl(btc: &str, progress: &dyn Fn(u8, &str), state: &State<Ap
             burn_error: None,
             claim_error: None,
             id_scan_cursor: 0,
+            payout_to: payout_to.map(|a| a.to_string()),
+            btc_locktime: None,
         });
         // The preimage is what claims the operator's BTC: it must be on disk BEFORE the burn.
         save_now(state, w, "redeem zBTC")?;
@@ -10262,7 +10462,10 @@ fn swap_redeem_btc_impl(btc: &str, progress: &dyn Fn(u8, &str), state: &State<Ap
         progress(50, "Still waiting for the operator's Bitcoin lock…");
     };
     progress(80, "Claiming your BTC (revealing the preimage)…");
-    let alice_dest = alice_dest()?;
+    let alice_dest = match payout_to {
+        Some(a) => zcrypt_bridge::parse_address(a, net)?,
+        None => alice_dest()?,
+    };
     let txid = match bswap::redeem_user_claim(alice_bk.as_ref(), &alice_key, &utxo, &preimage, &alice_dest) {
         Ok(t) => t,
         Err(e) => {
@@ -10277,8 +10480,9 @@ fn swap_redeem_btc_impl(btc: &str, progress: &dyn Fn(u8, &str), state: &State<Ap
             return Err(format!("the operator funded BTC but the claim failed: {e}. The redeem stays pending; retry from the pending list"));
         }
     };
+    let figures = payout_figures(state, &txid.to_string());
     with_wallet(state, |w| {
-        mark_redeem_claimed(w, idx, &txid.to_string());
+        mark_redeem_claimed(w, idx, &txid.to_string(), figures);
         w.pending_redeems.retain(|r| r.index != idx);
         Ok(())
     })?;
@@ -10623,6 +10827,25 @@ fn resume_pending_deposits(state: &State<AppState>, notes: &mut Vec<String>) -> 
             }
             Ok(())
         });
+        // How deep the lock is, for the History row (the conversion counts it itself while
+        // it runs; this covers one carried on after a restart).
+        let depth = alice_bk.tx_confirmations(&utxo.outpoint.txid);
+        let need = match net {
+            bitcoin::Network::Bitcoin => zcrypt_core::spv::min_conf_for(zcrypt_core::spv::BtcNet::Mainnet) as u32,
+            bitcoin::Network::Signet => zcrypt_core::spv::min_conf_for(zcrypt_core::spv::BtcNet::Signet) as u32,
+            bitcoin::Network::Regtest => 0,
+            _ => 1,
+        };
+        eprintln!("[worker] deposit #{}: lock {} has {:?} of {need} confirmation(s)", p.index, utxo.outpoint.txid, depth);
+        if let Ok(have) = depth {
+            let have = have.min(u32::MAX as u64) as u32;
+            DEPOSIT_CONFS.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(p.index, (have, need));
+            // Not deep enough for the mint yet: look again on the next pass. Waiting here
+            // would hold the worker for hours and freeze the count the screen shows.
+            if have < need && u64::from(btc_locktime) > btc_tip_now {
+                continue;
+            }
+        }
         // Past the CLTV the mint can no longer be claimed safely: the BTC comes back through
         // the refund branch (the Refund button, or the refund we already broadcast). The record
         // is NEVER dropped while the HTLC output is unspent.
@@ -10878,6 +11101,19 @@ fn resume_pending_redeems(state: &State<AppState>, notes: &mut Vec<String>) -> R
         match info.state.as_str() {
             "claimed" => {
                 notes.push(format!("redeem #{}: settled (the operator finalized the burn); record closed", r.index));
+                // Say on the History row what arrived: the payout is this wallet's own
+                // transaction, or the one that spent the bridge's lock.
+                let payout = r.claim_txid.clone().or_else(|| {
+                    let (t, v) = r.funding.as_ref()?;
+                    selfcustody_wallet(state, 0).ok()??.esplora.outspend(t, *v).ok()?
+                });
+                if let Some(txid) = payout {
+                    let figures = payout_figures(state, &txid);
+                    let _ = with_wallet(state, |w| {
+                        mark_redeem_claimed(w, r.index, &txid, figures);
+                        Ok(())
+                    });
+                }
                 drop_record(state);
             }
             "expired" => {
@@ -10903,34 +11139,81 @@ fn resume_pending_redeems(state: &State<AppState>, notes: &mut Vec<String>) -> R
                     let g = lock_active_wallet(state);
                     alice_key_at(&g.get().ok_or("wallet locked")?.account, r.index)
                 };
-                match zcrypt_bridge::wallet_flows::find_operator_redeem_htlc(
-                    alice_bk.as_ref(), &zc, r.started_height, zc_tip, info.timeout_height, &lock, &alice_key.pk, &reserve_pk,
-                    bitcoin::Amount::from_sat(r.value_sats),
-                )? {
+                // The payout was already sent on an earlier pass: follow it instead of
+                // sending it again. One confirmation closes the record.
+                if let Some(txid) = r.claim_txid.as_deref().and_then(|t| t.parse::<bitcoin::Txid>().ok()) {
+                    if let Ok(have) = alice_bk.tx_confirmations(&txid) {
+                        if have >= 1 {
+                            notes.push(format!("redeem #{}: the payout {txid} is confirmed on Bitcoin; record closed", r.index));
+                            let figures = payout_figures(state, &txid.to_string());
+                            let _ = with_wallet(state, |w| {
+                                mark_redeem_claimed(w, r.index, &txid.to_string(), figures);
+                                w.pending_redeems.retain(|x| x.index != r.index);
+                                Ok(())
+                            });
+                            done += 1;
+                        } else {
+                            notes.push(format!("redeem #{}: the payout {txid} is sent and waiting for its first confirmation", r.index));
+                        }
+                        continue;
+                    }
+                }
+                // A lock found on an earlier pass is one address to look at; only a first
+                // look searches for it.
+                let known = match r.btc_locktime {
+                    Some(lt) => {
+                        let script = zcrypt_bridge::htlc_script(&lock, &alice_key.pk, &reserve_pk, lt);
+                        bswap::find_funded_htlc(alice_bk.as_ref(), &script, bitcoin::Amount::from_sat(r.value_sats))?.map(|u| (u, lt))
+                    }
+                    None => None,
+                };
+                let found = match known {
+                    Some(k) => Some(k),
+                    // The lock was found before and is no longer there: it was spent, and
+                    // the branch below reads who spent it. No second search.
+                    None if r.btc_locktime.is_some() && r.funding.is_some() => None,
+                    None => zcrypt_bridge::wallet_flows::find_operator_redeem_htlc(
+                        alice_bk.as_ref(), &zc, r.started_height, zc_tip, info.timeout_height, &lock, &alice_key.pk, &reserve_pk,
+                        bitcoin::Amount::from_sat(r.value_sats),
+                    )?,
+                };
+                match found {
                     Some((utxo, lt)) => {
                         let _ = with_wallet(state, |w| {
                             if let Some(x) = w.pending_redeems.iter_mut().find(|x| x.index == r.index) {
                                 x.funding = Some((utxo.outpoint.txid.to_string(), utxo.outpoint.vout));
+                                x.btc_locktime = Some(lt);
                             }
                             Ok(())
                         });
                         let btc_tip = alice_bk.height()?;
                         let confs = alice_bk.tx_confirmations(&utxo.outpoint.txid).unwrap_or(0);
+                        // How deep the bridge's lock is, for the History row.
+                        REDEEM_CONFS.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(r.index, (confs.min(u32::MAX as u64) as u32, min_conf as u32));
                         // H2: no preimage against an unconfirmed funding or a CLTV too close.
                         if let Err(why) = zcrypt_bridge::wallet_flows::redeem_claim_is_safe(confs, min_conf, lt, btc_tip, min_conf) {
                             notes.push(format!("redeem #{}: the operator's BTC lock is visible; {why}", r.index));
                             continue;
                         }
-                        let dest = dest()?;
-                        match bswap::redeem_user_claim(alice_bk.as_ref(), &alice_key, &utxo, &preimage, &dest) {
+                        let dest = match &r.payout_to {
+                            Some(a) => zcrypt_bridge::parse_address(a, net)?,
+                            None => dest()?,
+                        };
+                        match bswap::redeem_user_claim_send(alice_bk.as_ref(), &alice_key, &utxo, &preimage, &dest) {
                             Ok(txid) => {
-                                notes.push(format!("redeem #{}: claimed the operator's BTC ({txid})", r.index));
+                                // Saved at once, so the row shows the payout while Bitcoin
+                                // confirms it; a later pass closes the record.
+                                notes.push(format!("redeem #{}: sent the payout on Bitcoin ({txid})", r.index));
+                                // A local test chain has no miners: this mines the block.
+                                if net == bitcoin::Network::Regtest {
+                                    let _ = alice_bk.confirm(&txid);
+                                }
                                 let _ = with_wallet(state, |w| {
-                                    mark_redeem_claimed(w, r.index, &txid.to_string());
-                                    w.pending_redeems.retain(|x| x.index != r.index);
+                                    if let Some(x) = w.pending_redeems.iter_mut().find(|x| x.index == r.index) {
+                                        x.claim_txid = Some(txid.to_string());
+                                    }
                                     Ok(())
                                 });
-                                done += 1;
                             }
                             Err(e) => {
                                 // L12: remember the rejection; no automatic re-broadcast.
@@ -10960,8 +11243,9 @@ fn resume_pending_redeems(state: &State<AppState>, notes: &mut Vec<String>) -> R
                                 "redeem #{}: your claim of the operator's BTC ({txid}) is confirmed; the BTC was paid to this wallet; record closed",
                                 r.index
                             ));
+                            let figures = payout_figures(state, &txid.to_string());
                             let _ = with_wallet(state, |w| {
-                                mark_redeem_claimed(w, r.index, &txid.to_string());
+                                mark_redeem_claimed(w, r.index, &txid.to_string(), figures);
                                 w.pending_redeems.retain(|x| x.index != r.index);
                                 Ok(())
                             });
@@ -11059,7 +11343,18 @@ struct PendingRedeemView {
     burn_error: Option<String>,
     claim_error: Option<String>,
     started: u64,
+    /// The Bitcoin address being paid, when the zBTC was sent to one.
+    payout_to: Option<String>,
+    /// The bridge's Bitcoin transaction that set the payout aside, once seen.
+    funding_txid: Option<String>,
+    /// Confirmations that transaction has and needs before the wallet collects it.
+    confs: Option<(u32, u32)>,
+    /// The wallet's own Bitcoin transaction paying the BTC out, once sent.
+    payout_txid: Option<String>,
 }
+
+/// Confirmations of the bridge's lock for each withdrawal (have, need), as the worker reads them.
+static REDEEM_CONFS: Mutex<Option<std::collections::HashMap<u32, (u32, u32)>>> = Mutex::new(None);
 
 /// The wallet's in-flight zBTC→BTC redeems (for the Bridge tab's pending list).
 #[tauri::command]
@@ -11077,6 +11372,10 @@ async fn list_pending_redeems(state: State<'_, AppState>) -> R<Vec<PendingRedeem
             burn_error: r.burn_error.clone(),
             claim_error: r.claim_error.clone(),
             started: r.started,
+            payout_to: r.payout_to.clone(),
+            funding_txid: r.funding.as_ref().map(|f| f.0.clone()),
+            confs: REDEEM_CONFS.lock().unwrap().as_ref().and_then(|m| m.get(&r.index).copied()),
+            payout_txid: r.claim_txid.clone(),
         })
         .collect())
 }
@@ -11992,11 +12291,13 @@ pub fn run() {
             list_pending_redeems,
             bridge_retry_redeem_claim,
             usdt::usdt_info,
+            usdt::eth_rpcs_in_use,
             usdt::usdt_deposit_address,
             usdt::usdt_redeem,
             usdt::usdt_redeems,
             usdt::usdt_redeem_progress,
             btc_wallet_info,
+            btc_received,
             btc_deposit_address,
             estimate_btc_send,
             btc_max_send,
@@ -12369,7 +12670,7 @@ mod live_3node {
                     }
                 })
             };
-            let redeemed = swap_redeem_btc_impl("0.05", &no_progress, &carol.st()).expect("redeem 0.05");
+            let redeemed = swap_redeem_btc_impl("0.05", None, &no_progress, &carol.st()).expect("redeem 0.05");
             assert_eq!(redeemed, 5_000_000);
             let h = v(wallet_health(carol.st())).expect("health");
             assert_eq!(h.pending_redeems, 0, "the redeem record is closed after the claim");

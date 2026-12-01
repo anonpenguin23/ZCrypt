@@ -720,7 +720,7 @@ export default function Rewards({
 
   return (
     <div>
-      <h2 className="view-title">🏆 Staking Rewards</h2>
+      <h2 className="view-title">Staking Rewards</h2>
       {!identLoaded || !delsLoaded ? (
         <div className="rewards-stage single">
           <section className="rewards-dash">

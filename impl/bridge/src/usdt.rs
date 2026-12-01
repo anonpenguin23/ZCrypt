@@ -1382,20 +1382,51 @@ impl Client {
         self.agreed(|eth, fin| Vault { eth, at: self.cfg.vault }.terms_at(token, fin, Some(fin)))
     }
 
+    /// How many of the wallet's Ethereum nodes must give the same answer: two, so one node
+    /// cannot lie on its own. A wallet with a single node (a test network on this machine)
+    /// has only that one.
+    fn needed(&self) -> usize {
+        self.eth.len().min(2)
+    }
+
+    /// One answer that [`Self::needed`] nodes give alike. The nodes are asked in order and a
+    /// node that does not answer (down, or refusing for now) is passed over, so one of them
+    /// being rate limited does not stop the wallet. A node that answers differently from
+    /// another is never passed over: that is a disagreement and nothing is believed.
     fn agreed<T: PartialEq>(&self, read: impl Fn(&Eth, u64) -> Result<T, String>) -> Result<T, String> {
         let mut got: Option<T> = None;
+        let mut same = 0usize;
+        let mut last = "no Ethereum node is configured".to_string();
         for eth in &self.eth {
-            if eth.chain_id()? != self.cfg.eth_chain_id {
-                return Err("an Ethereum node is on a different chain".into());
-            }
-            let v = read(eth, eth.finalized()?.0)?;
+            let answer = (|| -> Result<Option<T>, String> {
+                if eth.chain_id()? != self.cfg.eth_chain_id {
+                    return Ok(None);
+                }
+                read(eth, eth.finalized()?.0).map(Some)
+            })();
+            let v = match answer {
+                Ok(Some(v)) => v,
+                Ok(None) => return Err("an Ethereum node is on a different chain".into()),
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
             match &got {
                 Some(first) if *first != v => return Err("the Ethereum nodes disagree about the bridge".into()),
                 Some(_) => {}
                 None => got = Some(v),
             }
+            same += 1;
+            if same >= self.needed() {
+                break;
+            }
         }
-        got.ok_or_else(|| "no Ethereum node is configured".to_string())
+        match got {
+            Some(v) if same >= self.needed() => Ok(v),
+            Some(_) => Err(format!("only one Ethereum node answered, and two must agree: {last}")),
+            None => Err(last),
+        }
     }
 
     /// Ask for the tokens behind burn escrow `escrow_id` to be locked for `to`. Returns how many
@@ -1411,6 +1442,56 @@ impl Client {
         Ok(ok)
     }
 
+    /// The Ethereum transactions of one withdrawal: the one that set the payout aside (the
+    /// vault's `PayoutLocked` event for `escrow_id`) and the one that paid it out
+    /// (`PayoutClaimed`), each when it exists. Searched from the latest block back over
+    /// `lookback` blocks, `chunk` blocks per query, on the first of the wallet's nodes that
+    /// answers. For showing links only: nothing is decided on them.
+    pub fn payout_txs(&self, escrow_id: &Hash, lookback: u64, chunk: u64) -> Result<(Option<[u8; 32]>, Option<[u8; 32]>), String> {
+        let (locked, claimed) = (keccak(b"PayoutLocked(bytes32,address,bytes32,address,uint256,uint64)"), keccak(b"PayoutClaimed(bytes32,bytes32)"));
+        let mut last = "the wallet has no Ethereum node".to_string();
+        for eth in &self.eth {
+            let read = || -> Result<(Option<[u8; 32]>, Option<[u8; 32]>), String> {
+                let latest = eth.latest_block()?;
+                let floor = latest.saturating_sub(lookback);
+                let chunk = chunk.max(1);
+                let mut to = latest;
+                let (mut lock_tx, mut claim_tx) = (None, None);
+                loop {
+                    let from = floor.max(to.saturating_sub(chunk - 1));
+                    let logs = eth.logs(json!({
+                        "address": hex0x(&self.cfg.vault),
+                        "fromBlock": format!("0x{from:x}"),
+                        "toBlock": format!("0x{to:x}"),
+                        "topics": [[hex0x(&locked), hex0x(&claimed)], hex0x(escrow_id)],
+                    }))?;
+                    for l in &logs {
+                        if unhex(&l["address"])? != self.cfg.vault || l["removed"].as_bool() == Some(true) {
+                            continue;
+                        }
+                        let kind = l["topics"].as_array().and_then(|t| t.first()).map(unhex).transpose()?.unwrap_or_default();
+                        let Ok(tx) = <[u8; 32]>::try_from(unhex(&l["transactionHash"])?) else { continue };
+                        if kind == locked {
+                            lock_tx = Some(tx);
+                        } else if kind == claimed {
+                            claim_tx = Some(tx);
+                        }
+                    }
+                    // The lock is the older of the two, so finding it ends the search.
+                    if lock_tx.is_some() || from <= floor || from == 0 {
+                        return Ok((lock_tx, claim_tx));
+                    }
+                    to = from - 1;
+                }
+            };
+            match read() {
+                Ok(v) => return Ok(v),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     /// The vault has locked this payout (at least `amount` of `token`), finally, on every
     /// Ethereum node the wallet asks. Returns the expiry. Until this is `Ok` the secret must
     /// stay in the wallet.
@@ -1418,11 +1499,24 @@ impl Client {
         if self.eth.is_empty() {
             return Err("no Ethereum node is configured to check the payout against".into());
         }
+        // A node that cannot be reached at all is passed over. A node that answers must say
+        // the payout is locked: anything else from it, a refusal half way included, keeps
+        // the secret in the wallet. Two nodes must say yes.
         let mut expiry = u64::MAX;
+        let mut yes = 0usize;
+        let mut last = String::new();
         for e in &self.eth {
+            if let Err(why) = e.chain_id() {
+                last = why;
+                continue;
+            }
             expiry = expiry.min(payout_is_locked(e, &self.cfg, escrow_id, token, hashlock, to, amount, self.cfg.min_claim_window_secs / 2)?);
+            yes += 1;
+            if yes >= self.needed() {
+                return Ok(expiry);
+            }
         }
-        Ok(expiry)
+        Err(format!("too few Ethereum nodes answered to check the payout, and two must agree: {last}"))
     }
 
     /// Hand the secret to the sidecars so they collect the payout for the receiver (who may
@@ -1441,8 +1535,15 @@ impl Client {
 
     /// The payout as the first Ethereum node sees it now: 0 none, 1 locked, 2 paid, 3 released.
     pub fn payout_state(&self, escrow_id: &Hash) -> Result<VaultPayout, String> {
-        let eth = self.eth.first().ok_or("no Ethereum node is configured")?;
-        Vault { eth, at: self.cfg.vault }.payout(escrow_id)
+        // For showing progress only, so the first node that answers is enough.
+        let mut last = "no Ethereum node is configured".to_string();
+        for eth in &self.eth {
+            match (Vault { eth, at: self.cfg.vault }).payout(escrow_id) {
+                Ok(p) => return Ok(p),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 }
 

@@ -54,14 +54,31 @@ const DATA: Record<string, unknown> = {
     { asset_id: ZBTC, ticker: "zBTC", decimals: 8, balance: 2_500_000, unbacked: new URLSearchParams(location.search).has("unbacked") ? 1_000_000 : 0 },
     { asset_id: "77", ticker: "zUSDT", decimals: 6, balance: 346_000_000 },
   ],
+  registered_assets: [
+    { asset_id: "0", ticker: "ZCRYPT", decimals: 6 },
+    { asset_id: ZBTC, ticker: "zBTC", decimals: 8 },
+    { asset_id: "77", ticker: "zUSDT", decimals: 6 },
+  ],
+  list_pending_swaps: [],
+  swap_asset_settle: [],
+  swap_receive_address: ZC,
+  swap_asset_start: { ticket: "zcswap1." + "q7x2m9".repeat(40), give_ticker: "ZCRYPT", take_ticker: "zUSDT", my_timeout: 2_640_000, locked: true },
+  swap_asset_preview: { receive_ticker: "ZCRYPT", receive_amount: "100000000", receive_decimals: 6, pay_ticker: "zUSDT", pay_amount: "50000000", pay_decimals: 6, their_timeout: 2_640_000, blocks_left: 7200, my_timeout: 2_636_400, pay_balance: "346000000" },
+  swap_asset_accept: "Locked. The swap finishes on its own when they collect.",
   whitelisted_assets: ["zBTC", "zETH", "zSOL", "zBNB", "zTON", "zDAI", "zUSDT", "zGOLD"],
   scan_onchain: 0,
   wallet_health: { save_error: null, pending_secrets: 0, pending_deposits: 0, pending_redeems: 0, reward_notice: null },
   note_activity: true,
   app_visibility: false,
   list_pending_secrets: [],
+  eth_rpcs_in_use: [["https://eth.example", "https://ethereum-rpc.publicnode.com", "https://eth.merkle.io"], false],
+  btc_received: { address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", network: "bitcoin", error: "", payments: [{ txid: "5f".repeat(32), vout: 1, sats: 1_380_000, block_height: 978_165, first_seen: Math.floor(Date.now() / 1000) - 1800, spent: false }, { txid: "4e".repeat(32), vout: 0, sats: 150_000, block_height: null, first_seen: Math.floor(Date.now() / 1000), spent: false }] },
   btc_wallet_info: { connected: true, balance: 0.0153, deposit_address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq" },
   btc_deposit_address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+  bridge_status: { btc_connected: true, btc_balance: 0.0153, btc_checked: false, zbtc_asset: 1, zbtc_balance: 2_500_000, zbtc_maturing: 500_000, btc_network: "bitcoin", deposit_address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", lp_address: "" },
+  bridge_mature: "",
+  list_pending_deposits: [{ index: 12, value_sats: 1_000_000, asset_id: "1", btc_locktime: 925_400, funded: true, refund_txid: null, started: 0 }],
+  list_pending_redeems: [{ index: 14, value_sats: "750000", escrow_id_hex: "ab".repeat(32), zc_timeout: 2_600_000, funded: false, burn_error: null, claim_error: null, started: 0, payout_to: "bc1q9h7x2c4p0m8kq5t3w6yzn4e7r2u8d0s5a3f6jl" }],
   list_stealth_addresses: [
     { index: 0, address: STEALTH.slice(0, -6) + "k7m2pq", derived: false },
     { index: 1, address: STEALTH, derived: true },
@@ -130,7 +147,9 @@ const DATA: Record<string, unknown> = {
 let usdtBalance = 346_000_000;
 let usdcBalance = 59_000_000;
 let usdtPolls = 0;
-const usdtRedeemList: { index: number; amount: number; receive: number; to: string; status: string; note: string; escrow: string; timeout_height: number; started_at: number; done: boolean; ticker: string; symbol: string; decimals: number }[] = [];
+const usdtRedeemList: { index: number; amount: number; receive: number; to: string; status: string; note: string; escrow: string; timeout_height: number; started_at: number; done: boolean; ticker: string; symbol: string; decimals: number; eth_tx?: string; eth_lock_tx?: string }[] = [
+  { index: 1, amount: 28_000_000, receive: 23_000_000, to: "0x1111111111111111111111111111111111111111", status: "paid", note: "", escrow: "cd".repeat(32), timeout_height: 1_200_000, started_at: 0, done: true, ticker: "zUSDT", symbol: "USDT", decimals: 6, eth_tx: "ef".repeat(32) },
+];
 const SALE_QUOTE = { price_sats: 619, min_sats: 20_000, max_sats: 100_000_000, stock_atomic: 184_250_000_000, min_conf: 1, network: "bitcoin", ttl_secs: 86_400, btc_usd: 80_815 };
 const saleOrders: Record<string, { sats: number; polls: number; created: number }> = {};
 function saleView(id: string) {
@@ -279,7 +298,7 @@ export function installMock() {
         if (new URLSearchParams(window.location.search).get("usdt") === "off") return { success: true, data: none } satisfies Resp;
         const tokens = [{ ticker: "zUSDT", symbol: "USDT" }, { ticker: "zUSDC", symbol: "USDC" }];
         const usdc = String(args?.token ?? "") === "zUSDC";
-        return { success: true, data: { available: true, reason: "", tokens, ticker: usdc ? "zUSDC" : "zUSDT", symbol: usdc ? "USDC" : "USDT", decimals: 6, asset_id: usdc ? "78" : "77", min_amount: 5_000_000, mint_fee: usdc ? 1_000_000 : 2_000_000, redeem_fee: usdc ? 2_000_000 : 3_000_000, balance: usdc ? usdcBalance : usdtBalance } } satisfies Resp;
+        return { success: true, data: { available: true, reason: "", tokens, ticker: usdc ? "zUSDC" : "zUSDT", symbol: usdc ? "USDC" : "USDT", decimals: 6, asset_id: usdc ? "78" : "77", min_amount: 5_000_000, mint_fee: usdc ? 1_000_000 : 2_000_000, redeem_fee: usdc ? 2_000_000 : 3_000_000, balance: usdc ? usdcBalance : usdtBalance, eth_chain_id: 1 } } satisfies Resp;
       }
       if (cmd === "usdt_deposit_address") {
         usdtPolls += 1;
@@ -306,6 +325,8 @@ export function installMock() {
         for (const r of usdtRedeemList) {
           if (next[r.status]) r.status = next[r.status];
           r.done = r.status === "paid";
+          if (r.done) r.eth_tx = "9c".repeat(32);
+          else if (r.status !== "waiting") r.eth_lock_tx = "7b".repeat(32);
         }
         return { success: true, data: usdtRedeemList } satisfies Resp;
       }

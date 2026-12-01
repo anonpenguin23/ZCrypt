@@ -80,7 +80,7 @@ env:
   # wallet/src-tauri/src/usdt.rs): the contracts, the tokens it offers, the sidecars and
   # the Ethereum nodes, as one JSON document. Empty until the bridge is deployed: the wallet then shows
   # USDT as not available. Fill it in from `usdt_admin check` (impl/bridge/USDT.md).
-  ZCRYPT_USDT_PINS: ""
+  ZCRYPT_USDT_PINS: '{ "zcrypt-1": { "eth_chain_id": 1, "factory": "0x5afc10852e6b1f9e16b91b0dcd2e505d0c6aeb0a", "vault": "0x0e4e985e7c849ea3551a2e8a34f17e44efeba693", "forwarder_code_hash": "aef90f594028e7b8ff6f48f0de477f110b06aaeda02487dd5ef906001972db58", "tokens": [ { "token": "0xdAC17F958D2ee523a2206206994597C13D831ec7", "ticker": "zUSDT", "symbol": "USDT" } ], "min_claim_window_secs": 3600, "settle_margin_secs": 43200, "sidecars": ["https://zeth1.zcrypt.network", "https://zeth2.zcrypt.network"], "eth_rpcs": ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org"] } }'
 
 jobs:
   # A browser-downloaded disk image is checked on its own. A notarized app

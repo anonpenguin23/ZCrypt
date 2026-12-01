@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { call, fmt, fmtAsset, HeldAsset, isWhitelisted, unbackedNote, whitelistName } from "../lib/api";
+import { call, fmt, fmtAsset, HeldAsset, isWhitelisted, unbackedNote, usdtInfo, whitelistName } from "../lib/api";
 
 interface BtcWallet {
   connected: boolean;
@@ -25,6 +25,8 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
   const [assets, setAssets] = useState<HeldAsset[]>([]);
   const [btc, setBtc] = useState<BtcWallet | null>(null);
   const [whitelist, setWhitelist] = useState<string[]>([]);
+  // Coins that can be deposited from Ethereum (upper-case tickers).
+  const [tokens, setTokens] = useState<string[]>([]);
 
   const load = useCallback(async () => {
     await Promise.all([
@@ -37,6 +39,7 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
         .catch(() => {})
         .finally(() => setAssetsBusy(false)),
       call<string[]>("whitelisted_assets").then(setWhitelist).catch(() => {}),
+      usdtInfo().then((i) => setTokens(i.tokens.map((t) => t.ticker.toUpperCase()))).catch(() => {}),
     ]);
   }, []);
 
@@ -91,8 +94,8 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
   return (
     <div>
       <div className="dash-head">
-        <h2 className="view-title" style={{ margin: 0 }}>💰 Portfolio</h2>
-        <button className="btn-secondary" onClick={refresh} disabled={spinning}>{spinning ? "⟳ Refreshing…" : "🔄 Refresh"}</button>
+        <h2 className="view-title" style={{ margin: 0 }}>Portfolio</h2>
+        <button className="btn-secondary" onClick={refresh} disabled={spinning}>{spinning ? "Refreshing…" : "Refresh"}</button>
       </div>
 
       <div className="asset-grid">
@@ -144,7 +147,7 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
           ) : btc.connected ? (
             <>
               <div className="asset-amount">{btcFmt(btc.balance)}</div>
-              <div className="asset-sub">across all your addresses</div>
+              <div className="asset-sub">across all your addresses{btc.balance > 0 && " · turn it into zBTC under Receive or History"}</div>
             </>
           ) : (
             <>
@@ -161,13 +164,19 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
               <span className="asset-kind"><span className="whitelisted">whitelisted</span> {whitelistName(t)}</span>
             </div>
             <div className="asset-amount dim">—</div>
-            <div className="asset-sub">{t.toUpperCase() === "ZBTC" ? "Shield BTC into zBTC under Bridge." : "Name reserved by the network. Coming with its own bridge."}</div>
+            <div className="asset-sub">
+              {t.toUpperCase() === "ZBTC"
+                ? "Turn BTC into zBTC under Receive."
+                : tokens.includes(t.toUpperCase())
+                  ? `Deposit ${t.replace(/^z/i, "")} under Receive.`
+                  : "Name reserved by the network. Coming with its own bridge."}
+            </div>
           </div>
         ))}
       </div>
 
       <div className="dash-foot">
-        Your addresses are under <b>Receive</b>. <b>Send</b> moves any of these, including Bitcoin. Shield BTC into zBTC under <b>Bridge</b>.
+        Deposit under <b>Receive</b>, including USDT and Bitcoin. <b>Send</b> moves any of these, back to Ethereum or Bitcoin too. <b>History</b> shows the progress.
       </div>
     </div>
   );

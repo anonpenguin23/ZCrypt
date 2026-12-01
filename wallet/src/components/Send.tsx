@@ -10,14 +10,19 @@ import {
   SHARE_CHANNELS,
   ShareChannel,
   toBaseAsset,
+  usdtDepositAddress,
+  usdtInfo,
+  usdtRedeem,
+  type UsdtInfo,
 } from "../lib/api";
+import { listen } from "@tauri-apps/api/event";
 import Success from "../mobile/Success";
 import Waiting from "../mobile/Waiting";
 import { Btn } from "../mobile/ui";
 
-type Deliver = "normal" | "stealth" | "bearer";
+type Deliver = "normal" | "stealth" | "bearer" | "external";
 
-const BLURB: Record<Deliver, string> = {
+const BLURB: Record<Exclude<Deliver, "external">, string> = {
   normal:
     "On-chain payment to a zc1… address. The recipient's wallet scans and auto-credits it — no file to send. Visible to that address's view key.",
   stealth:
@@ -57,13 +62,14 @@ interface BtcQuote {
   inputs: number;
 }
 
-type SendWhat = "bearer" | "note" | "payment" | "btc";
+type SendWhat = "bearer" | "note" | "payment" | "btc" | "to-eth" | "to-btc";
 
 type Phase =
   | { kind: "form" }
   | { kind: "busy"; what: SendWhat }
   | { kind: "handoff"; what: "bearer" | "note"; pretty: string; file: string; filename: string }
-  | { kind: "sent"; what: "payment" | "btc"; pretty: string; detail?: string }
+  | { kind: "sent"; what: "payment" | "btc" | "to-btc"; pretty: string; detail?: string }
+  | { kind: "started"; pretty: string; detail: string }
   | { kind: "failed"; msg: string };
 
 const BUSY_COPY: Record<SendWhat, { title: string; subtitle: string }> = {
@@ -83,15 +89,29 @@ const BUSY_COPY: Record<SendWhat, { title: string; subtitle: string }> = {
     title: "Sending bitcoin",
     subtitle: "Signing the transaction and broadcasting it.",
   },
+  "to-eth": {
+    title: "Starting the withdrawal",
+    subtitle: "Locking your coins on this computer. This takes a few seconds.",
+  },
+  "to-btc": {
+    title: "Sending as Bitcoin",
+    subtitle: "Your zBTC is locked, then the Bitcoin is paid to the address.",
+  },
 };
+
+const isEthAddress = (a: string) => /^0x[0-9a-fA-F]{40}$/.test(a.trim());
+const looksBitcoin = (a: string) => /^(bc1|tb1|bcrt1|[13mn2])[0-9a-zA-Z]{20,}$/.test(a.trim());
 
 export default function Send({
   active,
   onSent,
+  onHistory,
+  toast,
 }: {
   active: boolean;
   onSent: () => void;
-  /** Kept so a result screen is not paired with a second toast. */
+  onHistory: () => void;
+  /** Only for a send that finishes after the user has left its screen. */
   toast: (t: string, b: string) => void;
 }) {
   const [assets, setAssets] = useState<HeldAsset[]>([]);
@@ -128,6 +148,46 @@ export default function Send({
 
   const isBtc = sel === "btc";
   const asset = assets.find((a) => String(a.asset_id) === sel) ?? FALLBACK;
+
+  // Coins that have a home on another chain can be sent there: a token to an Ethereum
+  // address (it arrives as the token), zBTC to a Bitcoin address (it arrives as BTC).
+  const [bridge, setBridge] = useState<UsdtInfo | null>(null);
+  const [tokenTickers, setTokenTickers] = useState<string[]>([]);
+  const [ownDeposit, setOwnDeposit] = useState("");
+  const [live, setLive] = useState<{ percent: number; phase: string } | null>(null);
+  const run = useRef(0);
+  useEffect(() => {
+    if (!active) return;
+    usdtInfo().then((i) => setTokenTickers(i.tokens.map((t) => t.ticker.toUpperCase()))).catch(() => setTokenTickers([]));
+  }, [active]);
+  const extKind: "eth" | "btc" | null = isBtc ? null : tokenTickers.includes(asset.ticker.toUpperCase()) ? "eth" : asset.ticker.toUpperCase() === "ZBTC" ? "btc" : null;
+  useEffect(() => {
+    setBridge(null);
+    if (extKind !== "eth") return;
+    const asked = asset.ticker;
+    usdtInfo(asked).then((i) => i.ticker === asked && setBridge(i)).catch(() => {});
+    usdtDepositAddress().then((d) => setOwnDeposit(d.address.toLowerCase())).catch(() => {});
+  }, [extKind, asset.ticker]);
+  useEffect(() => {
+    if (deliver === "external" && !extKind) setDeliver("normal");
+  }, [deliver, extKind]);
+  useEffect(() => {
+    const un = listen<{ percent: number; phase: string }>("swap-progress", (e) => setLive(e.payload));
+    return () => {
+      un.then((f) => f());
+    };
+  }, []);
+  const external = !isBtc && deliver === "external" && extKind !== null;
+  const outName = extKind === "eth" ? bridge?.symbol ?? "USDT" : "BTC";
+
+  /** The address typed decides the route: a coin's own chain, or the chain it came from. */
+  function typeRecipient(v: string) {
+    setRecipient(v);
+    const t = v.trim();
+    if (extKind === "eth" && /^0x/i.test(t)) setDeliver("external");
+    else if (extKind === "btc" && looksBitcoin(t)) setDeliver("external");
+    else if (deliver === "external" && /^zc1/i.test(t)) setDeliver("normal");
+  }
 
   // Quote the Bitcoin fee whenever the address, amount or speed changes (debounced). The
   // quote runs the real coin selection, so what it says is what the send will pay.
@@ -207,6 +267,63 @@ export default function Send({
       if (!base || base <= 0) throw new Error("Enter a valid amount.");
       if (base > asset.balance) throw new Error(`Amount exceeds your ${asset.ticker} balance.`);
       const pretty = `${fmtAsset(base, asset.decimals)} ${asset.ticker}`;
+
+      if (external && extKind === "eth") {
+        const to = recipient.trim();
+        if (!isEthAddress(to)) throw new Error("Enter an Ethereum address. It starts with 0x and has 40 more characters.");
+        if (ownDeposit && to.toLowerCase() === ownDeposit)
+          throw new Error(`That is this wallet's own deposit address. ${outName} sent there comes straight back as ${asset.ticker}, minus two fees.`);
+        if (!bridge || !bridge.available) throw new Error(`${outName} cannot be paid out right now${bridge?.reason ? `: ${bridge.reason}` : "."}`);
+        if (base < bridge.min_amount) throw new Error(`The smallest amount that can go to Ethereum is ${fmtAsset(bridge.min_amount, bridge.decimals)} ${asset.ticker}.`);
+        started = true;
+        const mine = ++run.current;
+        setPhase({ kind: "busy", what: "to-eth" });
+        let r;
+        try {
+          r = await usdtRedeem(amount.trim().replace(",", "."), to, asset.ticker);
+        } catch (e) {
+          // The user may have left this screen to wait in History.
+          if (run.current === mine) throw e;
+          onSent();
+          loadAssets();
+          toast(`${outName} withdrawal`, errText(e));
+          return;
+        }
+        setAmount("");
+        setRecipient("");
+        onSent();
+        loadAssets();
+        if (run.current !== mine) return;
+        setPhase({
+          kind: "started",
+          pretty: `${fmtAsset(r.receive, r.decimals || bridge.decimals)} ${outName}`,
+          detail: `To ${to}. It takes about 20 minutes. Keep the wallet open until History says Paid. If it is not paid, your ${asset.ticker} comes back to this wallet.`,
+        });
+        return;
+      }
+      if (external && extKind === "btc") {
+        const to = recipient.trim();
+        if (!looksBitcoin(to)) throw new Error("Enter a Bitcoin address.");
+        started = true;
+        const mine = ++run.current;
+        setLive({ percent: 0, phase: "Starting…" });
+        setPhase({ kind: "busy", what: "to-btc" });
+        try {
+          const redeemed = await call<number>("swap_redeem_btc", { btc: amount.trim(), to });
+          setAmount("");
+          setRecipient("");
+          onSent();
+          loadAssets();
+          // The user may have left this screen to wait in History.
+          if (run.current === mine) setPhase({ kind: "sent", what: "to-btc", pretty: `${satsToBtc(redeemed)} BTC`, detail: `Paid to ${to}` });
+        } catch (e) {
+          onSent();
+          loadAssets();
+          if (run.current === mine) throw e;
+          toast("Bitcoin send", errText(e));
+        }
+        return;
+      }
 
       if (deliver !== "bearer") {
         if (!recipient.startsWith("zc1")) throw new Error("Recipient must be a zc1… address.");
@@ -308,7 +425,70 @@ export default function Send({
 
   if (phase.kind === "busy") {
     const copy = BUSY_COPY[phase.what];
+    if (phase.what === "to-btc") {
+      // This one takes as long as Bitcoin does. It carries on without this screen.
+      return (
+        <Waiting
+          title={copy.title}
+          subtitle={live?.phase || copy.subtitle}
+          pct={live?.percent ?? 0}
+          hint="Keep the wallet open. You can leave this screen: History shows the progress."
+          foot={
+            <Btn
+              kind="secondary"
+              full
+              onClick={() => {
+                run.current++;
+                setPhase({ kind: "form" });
+                onHistory();
+              }}
+            >
+              Follow it in History
+            </Btn>
+          }
+        />
+      );
+    }
+    if (phase.what === "to-eth") {
+      // The withdrawal is in History from its first step, so the wait can be spent there.
+      return (
+        <Waiting
+          icon="send"
+          title={copy.title}
+          subtitle={copy.subtitle}
+          hint="Keep the wallet open. You can leave this screen: History shows the progress."
+          foot={
+            <Btn
+              kind="secondary"
+              full
+              onClick={() => {
+                run.current++;
+                setPhase({ kind: "form" });
+                onHistory();
+              }}
+            >
+              Follow it in History
+            </Btn>
+          }
+        />
+      );
+    }
     return <Waiting icon="send" title={copy.title} subtitle={copy.subtitle} hint="Keep the wallet open." />;
+  }
+  if (phase.kind === "started") {
+    return (
+      <Success
+        title={`${phase.pretty} on its way`}
+        subtitle="Your coins are locked and the payout has started."
+        doneLabel="Follow it in History"
+        onDone={() => {
+          setPhase({ kind: "form" });
+          onHistory();
+        }}
+      >
+        <div className="m-done-detail">{phase.detail}</div>
+      </Success>
+    );
   }
   if (phase.kind === "failed") {
     return (
@@ -330,6 +510,8 @@ export default function Send({
         subtitle={
           phase.what === "btc"
             ? "Broadcast on the Bitcoin network."
+            : phase.what === "to-btc"
+            ? "Your zBTC was turned into Bitcoin and paid out."
             : "Settled on the chain. The recipient's wallet credits it on the next refresh."
         }
         onDone={() => setPhase({ kind: "form" })}
@@ -378,7 +560,7 @@ export default function Send({
 
   return (
     <div>
-      <h2 className="view-title">📤 Send</h2>
+      <h2 className="view-title">Send</h2>
       <div className="card" style={{ maxWidth: 640, margin: "0 auto" }}>
         <div className="field">
           <label>Asset</label>
@@ -400,7 +582,7 @@ export default function Send({
           {isBtc && (
             <div style={{ fontSize: "0.8rem", opacity: 0.7, marginTop: "0.5rem" }}>
               Real on-chain Bitcoin to any external address, signed here with keys from your phrase. To move BTC{" "}
-              <b>privately</b>, shield it to zBTC in the Bridge tab, then send zBTC here.
+              <b>privately</b>, turn it into zBTC under Receive, then send zBTC here.
             </div>
           )}
         </div>
@@ -423,18 +605,37 @@ export default function Send({
               <option value="normal">To a normal address — on-chain, auto-credited</option>
               <option value="stealth">To a stealth address — encrypted file, max privacy</option>
               <option value="bearer">As a bearer coin — a file anyone can open and be credited</option>
+              {extKind === "eth" && <option value="external">To an Ethereum address — arrives as {outName}</option>}
+              {extKind === "btc" && <option value="external">To a Bitcoin address — arrives as BTC</option>}
             </select>
-            <div style={{ fontSize: "0.8rem", opacity: 0.7, marginTop: "0.5rem" }}>{BLURB[deliver]}</div>
+            <div style={{ fontSize: "0.8rem", opacity: 0.7, marginTop: "0.5rem" }}>
+              {deliver !== "external"
+                ? BLURB[deliver]
+                : extKind === "eth"
+                ? `Your ${asset.ticker} is burned and the same amount of ${outName}, minus the fee, is paid to the Ethereum address. Any address works, an exchange deposit address too. It takes about 20 minutes.`
+                : "Your zBTC is burned and the same amount of BTC is paid to the Bitcoin address, minus the Bitcoin network fee for the payout (a few hundred sats, shown in History once it is paid). It takes as long as Bitcoin needs to confirm, usually under an hour."}
+            </div>
           </div>
         )}
 
         {(isBtc || deliver !== "bearer") && (
           <div className="field">
-            <label>{isBtc ? "Bitcoin address" : deliver === "stealth" ? "Recipient stealth address" : "Recipient address"}</label>
+            <label>
+              {isBtc || (external && extKind === "btc")
+                ? "Bitcoin address"
+                : external
+                ? "Ethereum address"
+                : deliver === "stealth"
+                ? "Recipient stealth address"
+                : "Recipient address"}
+            </label>
             <input
               value={recipient}
-              onChange={(e) => setRecipient(e.target.value)}
-              placeholder={isBtc ? "bc1… / tb1… / bcrt1…" : "zc1…"}
+              onChange={(e) => typeRecipient(e.target.value)}
+              placeholder={isBtc || (external && extKind === "btc") ? "bc1… / tb1… / bcrt1…" : external ? "0x…" : extKind === "eth" ? "zc1…, or 0x… to send it as " + outName : extKind === "btc" ? "zc1…, or a Bitcoin address to send it as BTC" : "zc1…"}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
             />
           </div>
         )}
@@ -467,15 +668,50 @@ export default function Send({
           )}
         </div>
 
-        {!isBtc && deliver !== "bearer" && (
+        {external && extKind === "eth" && bridge && (
+          <div className="buy-receive">
+            {(() => {
+              let base = 0;
+              try {
+                base = toBaseAsset(amount, asset.decimals);
+              } catch {
+                /* still typing */
+              }
+              // The fee and the smallest amount come from the bridge. When it cannot be
+              // read there are no numbers to show, and a payout would be refused.
+              if (!bridge.available)
+                return (
+                  <span className="usdt-fee" style={{ color: "var(--color-yellow)" }}>
+                    {outName} cannot be paid out right now, so the fee is not known{bridge.reason ? `: ${bridge.reason}` : "."} Your {asset.ticker} stays in this wallet. Try again in a few minutes.
+                  </span>
+                );
+              return base > 0 ? (
+                <>
+                  The address gets <b>{fmtAsset(Math.max(0, base - bridge.redeem_fee), bridge.decimals)} {outName}</b>
+                  <span className="usdt-fee"> after the {fmtAsset(bridge.redeem_fee, bridge.decimals)} {outName} fee. Smallest amount: {fmtAsset(bridge.min_amount, bridge.decimals)}.</span>
+                </>
+              ) : (
+                <span className="usdt-fee">
+                  The fee is {fmtAsset(bridge.redeem_fee, bridge.decimals)} {outName}. Smallest amount: {fmtAsset(bridge.min_amount, bridge.decimals)} {asset.ticker}.
+                </span>
+              );
+            })()}
+          </div>
+        )}
+        {external && (
+          <div style={{ fontSize: "0.76rem", opacity: 0.62, margin: "0.4rem 0 0.7rem" }}>
+            Check the address twice. A payment to a wrong address cannot be undone. A <b>0.01 ZCRYPT</b> gas fee is added.
+          </div>
+        )}
+        {!isBtc && !external && deliver !== "bearer" && (
           <div style={{ fontSize: "0.76rem", opacity: 0.62, margin: "-0.3rem 0 0.7rem" }}>
-            ⛽ A <b>0.01 ZCRYPT</b> gas fee is added automatically. ZCRYPT is the gas for everything —
+            A <b>0.01 ZCRYPT</b> gas fee is added automatically. ZCRYPT is the gas for everything —
             so keep a little on hand even to move zBTC or other assets. (Staking is free.)
           </div>
         )}
         {!isBtc && deliver === "bearer" && (
           <div style={{ fontSize: "0.76rem", opacity: 0.62, margin: "-0.3rem 0 0.7rem" }}>
-            ⛽ The file includes <b>0.01 ZCRYPT</b> gas so the recipient can claim it with an empty
+            The file includes <b>0.01 ZCRYPT</b> gas so the recipient can claim it with an empty
             wallet. Creating the file also spends <b>0.02 ZCRYPT</b> in gas.
           </div>
         )}
@@ -488,8 +724,10 @@ export default function Send({
             : isBtc
             ? "₿ Send BTC"
             : deliver === "bearer"
-            ? "💠 Create Bearer Coin"
-            : "📤 Send"}
+            ? "Create Bearer Coin"
+            : external
+            ? `Send as ${outName}`
+            : "Send"}
         </button>
       </div>
     </div>

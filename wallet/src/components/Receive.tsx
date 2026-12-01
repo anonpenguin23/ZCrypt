@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type DragEvent } from "react";
 import QRCode from "qrcode";
-import { call, copySensitive, fmtAsset } from "../lib/api";
+import { call, copySensitive, fmtAsset, usdtDepositAddress, usdtInfo, type UsdtInfo } from "../lib/api";
+import BtcToZbtc from "./BtcToZbtc";
 import { CopyButton } from "./Share";
 import Success from "../mobile/Success";
 import Waiting from "../mobile/Waiting";
@@ -20,7 +21,7 @@ interface Stealth {
 
 const QR_COLOR = { dark: "#0b0f19", light: "#ffffff" };
 
-type TileId = "zcrypt" | "shield" | "btc";
+type TileId = "zcrypt" | "shield" | "btc" | "eth";
 
 function shortAddr(address: string): string {
   if (!address) return "…";
@@ -96,7 +97,15 @@ export default function Receive({
   onReceived,
   incoming = "",
   onConsumed,
+  active,
+  onHistory,
+  onChanged,
 }: {
+  active: boolean;
+  /** Open History, where deposits show their progress. */
+  onHistory: () => void;
+  /** Something this screen started has finished (BTC became zBTC). */
+  onChanged: (msg: string) => void;
   onReceived: (r: ReceivedInfo) => void;
   /** Text of a `.zcrypt` file the OS opened with the app; credited as soon as it arrives. */
   incoming?: string;
@@ -126,7 +135,12 @@ export default function Receive({
   const showQr = useCallback((text: string, title: string) => setBigQr({ text, title }), []);
   const hideQr = useCallback(() => setBigQr(null), []);
   const [open, setOpen] = useState<TileId | null>(null);
-
+  // Tokens that can be paid in from Ethereum (USDT first), their fees, and this wallet's
+  // Ethereum address for them: one address for every token.
+  const [bridge, setBridge] = useState<UsdtInfo | null>(null);
+  const [eth, setEth] = useState("");
+  const [ethErr, setEthErr] = useState("");
+  const tokenNames = bridge ? bridge.tokens.map((t) => t.symbol).join(" / ") : "";
   // Drop zone
   const [blob, setBlob] = useState("");
   const [busy, setBusy] = useState(false);
@@ -148,6 +162,65 @@ export default function Receive({
   useEffect(() => {
     load();
   }, [load]);
+  // The token tile is drawn at once from what this wallet showed last time (kept on this
+  // computer under the wallet's own address), then checked against the bridge. An address
+  // is only kept once the bridge's servers were watching it, so a remembered one is safe to
+  // show. A check that fails leaves the tile as it is.
+  const cacheKey = normal ? `zc-rx-tokens:${normal.slice(0, 40)}` : "";
+  useEffect(() => {
+    if (!cacheKey) return;
+    try {
+      const c = JSON.parse(localStorage.getItem(cacheKey) ?? "null") as { info: UsdtInfo; eth: string } | null;
+      if (c?.info?.tokens?.length && c.eth) {
+        setBridge((cur) => cur ?? c.info);
+        setEth((cur) => cur || c.eth);
+      }
+    } catch {
+      /* nothing remembered */
+    }
+  }, [cacheKey]);
+  useEffect(() => {
+    if (!active) return;
+    let stop = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const ask = (left: number) => {
+      usdtInfo()
+        .then(async (i) => {
+          if (stop) return;
+          if (i.tokens.length === 0) {
+            // A wallet with no bridge on this network. An answer that names no tokens while
+            // one is remembered is a network that could not be reached: keep the tile.
+            if (!/not available on this network/i.test(i.reason) && left > 0) retry = setTimeout(() => ask(left - 1), 4000);
+            else if (/not available on this network/i.test(i.reason)) setBridge(null);
+            return;
+          }
+          setBridge(i);
+          try {
+            const d = await usdtDepositAddress();
+            if (stop) return;
+            setEth(d.address);
+            setEthErr("");
+            if (cacheKey) {
+              try {
+                localStorage.setItem(cacheKey, JSON.stringify({ info: i, eth: d.address }));
+              } catch {
+                /* no storage */
+              }
+            }
+          } catch (e) {
+            if (!stop) setEthErr(String(e instanceof Error ? e.message : e));
+          }
+        })
+        .catch(() => {
+          if (!stop && left > 0) retry = setTimeout(() => ask(left - 1), 4000);
+        });
+    };
+    ask(3);
+    return () => {
+      stop = true;
+      if (retry) clearTimeout(retry);
+    };
+  }, [active, cacheKey]);
 
   // A file handed over by the OS behaves like a drop: show it, then credit it.
   useEffect(() => {
@@ -387,6 +460,13 @@ export default function Receive({
             <span className="rx-tile-name">Bitcoin</span>
             <span className="rx-tile-sub">{shortAddr(btcAddr)}</span>
           </button>
+          {bridge && (
+            <button className={`rx-tile${open === "eth" ? " open" : ""}`} type="button" aria-pressed={open === "eth"} onClick={() => toggle("eth")}>
+              <span className="rx-glyph d" aria-hidden="true">$</span>
+              <span className="rx-tile-name">{tokenNames}</span>
+              <span className="rx-tile-sub">{eth ? shortAddr(eth) : "…"}</span>
+            </button>
+          )}
         </aside>
 
         {open === "zcrypt" && (
@@ -513,13 +593,50 @@ export default function Receive({
           <div className="rx-sheet">
             <div className="eyebrow">Bitcoin chain · bc1</div>
             <h3>Bitcoin address</h3>
-            <p>Real bitcoin. Deposit here, then shield it into zBTC under Bridge, or send it out under Send.</p>
+            <p>Real bitcoin. Bitcoin sent here stays bitcoin in this wallet until you turn it into zBTC below, or send it out under Send. History shows it arriving.</p>
             <div className="rx-addr" title={btcAddr}>{btcAddr || "Loading…"}</div>
             <div className="rx-row">
               {btcAddr && <CopyButton text={btcAddr} label="Copy address" />}
               <button className="ghost" type="button" disabled={!btcAddr} onClick={() => showQr(btcAddr, "Bitcoin address")}>Large QR</button>
             </div>
             <div className="rx-fine">Restored by the same phrase.</div>
+            <div className="rx-rule" />
+            <div className="rx-key-label">Turn BTC into zBTC</div>
+            <BtcToZbtc onDone={onChanged} onHistory={onHistory} />
+          </div>
+        )}
+
+        {open === "eth" && bridge && (
+          <div className="rx-sheet">
+            <div className="eyebrow">Ethereum network · ERC-20</div>
+            <h3>{tokenNames} address</h3>
+            <p>
+              {tokenNames} sent here arrives in this wallet as {bridge.tokens.map((t) => t.ticker).join(" / ")}, about 15 minutes after Ethereum confirms it.
+              The address is yours: use it as often as you like.
+            </p>
+            {!bridge.available ? (
+              <div className="msg warn">{bridge.symbol} cannot be deposited right now: {bridge.reason}</div>
+            ) : (
+              <>
+                <div className="rx-addr" title={eth}>{eth || (ethErr ? "Not available" : "Loading…")}</div>
+                {ethErr && !eth && <div className="msg err">{ethErr}</div>}
+                <div className="rx-row">
+                  {eth && <CopyButton text={eth} label="Copy address" />}
+                  <button className="ghost" type="button" disabled={!eth} onClick={() => showQr(eth, `${tokenNames} address`)}>Large QR</button>
+                </div>
+                <div className="msg warn rx-warn">
+                  <b>{tokenNames} on the Ethereum network only.</b> Sent on Tron or any other network, it will not arrive.
+                </div>
+                <div className="rx-facts">
+                  <div><span>Smallest deposit</span><b>{fmtAsset(bridge.min_amount, bridge.decimals)} {bridge.symbol}</b></div>
+                  <div><span>Fee per deposit</span><b>{fmtAsset(bridge.mint_fee, bridge.decimals)} {bridge.symbol}</b></div>
+                  <div><span>Arrives</span><b>About 15 minutes</b></div>
+                </div>
+                <div className="rx-row">
+                  <button className="btn-link" type="button" onClick={onHistory}>Your deposits and their progress are in History</button>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>

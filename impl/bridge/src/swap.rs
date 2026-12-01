@@ -3223,10 +3223,22 @@ pub fn redeem_user_claim(
     preimage: &[u8],
     user_dest: &Address,
 ) -> Result<bitcoin::Txid, String> {
-    let fee = htlc_spend_fee_for(user_btc, 3, utxo.value.to_sat())?;
-    let txid = user_btc.claim(utxo, preimage, user_btc_key, user_dest, fee)?;
+    let txid = redeem_user_claim_send(user_btc, user_btc_key, utxo, preimage, user_dest)?;
     user_btc.confirm(&txid)?;
     Ok(txid)
+}
+
+/// [`redeem_user_claim`] without the wait: the claim is broadcast and its txid returned at
+/// once, for a caller that follows the confirmations itself (the wallet's worker).
+pub fn redeem_user_claim_send(
+    user_btc: &dyn BtcBackend,
+    user_btc_key: &Key,
+    utxo: &HtlcUtxo,
+    preimage: &[u8],
+    user_dest: &Address,
+) -> Result<bitcoin::Txid, String> {
+    let fee = htlc_spend_fee_for(user_btc, 3, utxo.value.to_sat())?;
+    user_btc.claim(utxo, preimage, user_btc_key, user_dest, fee)
 }
 
 /// OPERATOR side, step 4 of a redeem: after the user has claimed the BTC, read the revealed

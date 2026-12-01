@@ -2,7 +2,7 @@ import { useState } from "react";
 import { copy, copySensitive, saveFile, openExternal } from "../lib/api";
 
 /** A copy button that confirms with a transient "Copied!" state (non-secret text). */
-export function CopyButton({ text, label = "⧉ Copy", className = "copy-btn" }: { text: string; label?: string; className?: string }) {
+export function CopyButton({ text, label = "Copy", className = "copy-btn" }: { text: string; label?: string; className?: string }) {
   const [done, setDone] = useState(false);
   return (
     <button
@@ -44,7 +44,7 @@ export function ShareBar({ text, filename }: { text: string; filename: string })
             setTimeout(() => setCopied(false), 1500);
           }}
         >
-          {copied ? "✓ Copied (clears in 60 s)" : "⧉ Copy (clears in 60 s)"}
+          {copied ? "✓ Copied (clears in 60 s)" : "Copy (clears in 60 s)"}
         </button>
         <button
           className="copy-btn"
@@ -57,7 +57,7 @@ export function ShareBar({ text, filename }: { text: string; filename: string })
             }
           }}
         >
-          💾 Save file
+          Save file
         </button>
         {saved && (
           <div style={{ flexBasis: "100%", fontSize: "0.78rem", opacity: 0.75, marginTop: "0.3rem" }}>

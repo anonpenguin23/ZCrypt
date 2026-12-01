@@ -75,6 +75,33 @@ pub struct WalletUtxo {
 const SCAN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 
 type ScanCache = std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<WalletUtxo>)>>;
+type HeaderCache = std::sync::Mutex<std::collections::HashMap<(String, u64), [u8; 80]>>;
+fn header_cache() -> &'static HeaderCache {
+    static CACHE: std::sync::OnceLock<HeaderCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+static LAST_TIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The highest Bitcoin tip any lookup in this process has returned, or 0 before the first.
+/// For display only: it costs no request.
+pub fn last_known_tip() -> u64 {
+    LAST_TIP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A second public server with the same interface, for the default mainnet server only. A
+/// server the user chose themselves has no stand-in: their choice of who sees their
+/// addresses is kept.
+fn mirror_of(base: &str) -> Option<&'static str> {
+    (base == "https://blockstream.info/api").then_some("https://mempool.space/api")
+}
+
+/// Until when each server is passed over for its mirror, after it refused for asking too often.
+fn throttled_until() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn scan_cache() -> &'static ScanCache {
     static CACHE: std::sync::OnceLock<ScanCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -95,13 +122,33 @@ impl Esplora {
     /// pause: public Esplora servers throttle the burst a gap-limit scan makes, and giving
     /// up on the first 429 turned a routine send into "could not pay". A `Retry-After`
     /// header is honoured (capped); otherwise 2 s, 4 s, 8 s, 16 s.
+    ///
+    /// The default public server has a second public server behind it (see [`mirror_of`]):
+    /// when the first refuses for asking too often, the request goes to the second at once,
+    /// and so does everything else for the next ten minutes.
     fn get(&self, path: &str) -> Result<ureq::Response, String> {
         const RETRIES: u32 = 4;
+        let mirror = mirror_of(&self.base);
+        if let Some(m) = mirror {
+            let throttled = throttled_until().lock().unwrap().get(&self.base).is_some_and(|t| std::time::Instant::now() < *t);
+            if throttled {
+                let url = format!("{m}{path}");
+                if let Ok(r) = crate::proxied_agent(m, 30).get(&url).call() {
+                    return Ok(r);
+                }
+            }
+        }
         let url = format!("{}{path}", self.base);
         let mut wait = std::time::Duration::from_secs(2);
         for attempt in 0..=RETRIES {
             match self.agent().get(&url).call() {
                 Ok(r) => return Ok(r),
+                Err(ureq::Error::Status(429, _)) if mirror.is_some() => {
+                    let m = mirror.expect("checked");
+                    throttled_until().lock().unwrap().insert(self.base.clone(), std::time::Instant::now() + std::time::Duration::from_secs(600));
+                    let alt = format!("{m}{path}");
+                    return crate::proxied_agent(m, 30).get(&alt).call().map_err(|e| format!("{url}: status code 429, and {e}"));
+                }
                 Err(ureq::Error::Status(code @ (429 | 502 | 503), r)) if attempt < RETRIES => {
                     let hinted = r
                         .header("Retry-After")
@@ -245,19 +292,32 @@ impl Esplora {
 
     /// Current chain tip height.
     pub fn tip_height(&self) -> Result<u64, String> {
-        self.get_text("/blocks/tip/height")?.trim().parse().map_err(|e| format!("tip height: {e}"))
+        let tip: u64 = self.get_text("/blocks/tip/height")?.trim().parse().map_err(|e| format!("tip height: {e}"))?;
+        LAST_TIP.fetch_max(tip, std::sync::atomic::Ordering::Relaxed);
+        Ok(tip)
     }
 
     /// The raw 80-byte block header at `height` (via `/block-height` → `/block/:hash/header`).
     /// Untrusted transport for the consensus SPV chain: the header's own proof-of-work
     /// is what gets verified, so a lying endpoint cannot forge anything.
     pub fn block_header(&self, height: u64) -> Result<[u8; 80], String> {
+        // A header buried 12 deep does not change, and the search that places a withdrawal's
+        // lock reads the same hundred of them on every pass: two requests each, which a
+        // public server answers with refusals. They are kept for the life of the process.
+        let key = (self.base.clone(), height);
+        if let Some(h) = header_cache().lock().unwrap().get(&key) {
+            return Ok(*h);
+        }
         let hash = self.get_text(&format!("/block-height/{height}"))?;
         let hex_hdr = self.get_text(&format!("/block/{}/header", hash.trim()))?;
-        hex::decode(hex_hdr.trim())
+        let header: [u8; 80] = hex::decode(hex_hdr.trim())
             .map_err(|e| e.to_string())?
             .try_into()
-            .map_err(|_| "header is not 80 bytes".to_string())
+            .map_err(|_| "header is not 80 bytes".to_string())?;
+        if height.saturating_add(12) <= last_known_tip() {
+            header_cache().lock().unwrap().insert(key, header);
+        }
+        Ok(header)
     }
 
     /// Raw bytes of a transaction (`/tx/:txid/hex`).
