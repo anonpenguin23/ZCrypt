@@ -315,6 +315,40 @@ impl Bridge {
     }
 }
 
+/// Public Ethereum mainnet nodes run by different operators, asked after the release's own
+/// when one of those does not answer (a free endpoint refuses when it is busy). The wallet
+/// still needs two nodes that answer alike, and stops at any that disagrees.
+const ETH_MAINNET_FALLBACKS: [&str; 3] = ["https://ethereum-rpc.publicnode.com", "https://eth.merkle.io", "https://eth-mainnet.public.blastapi.io"];
+
+/// The Ethereum nodes this wallet asks, in order: the owner's list from Settings when there
+/// is one, and nothing else; otherwise the release's nodes followed by the public fallbacks
+/// (mainnet only).
+fn eth_rpcs_for(pin: &Pin, chosen: &[String]) -> Vec<String> {
+    if !chosen.is_empty() {
+        return chosen.to_vec();
+    }
+    let mut list = pin.eth_rpcs.clone();
+    if pin.eth_chain_id == 1 {
+        for f in ETH_MAINNET_FALLBACKS {
+            if !list.iter().any(|u| u.trim_end_matches('/') == f) {
+                list.push(f.to_string());
+            }
+        }
+    }
+    list
+}
+
+/// The Ethereum nodes in use, for the Settings screen: `(the list, whether it is the owner's own)`.
+#[tauri::command]
+pub(crate) async fn eth_rpcs_in_use(state: State<'_, AppState>) -> R<(Vec<String>, bool)> {
+    let dir = state.data_dir.lock().unwrap().clone();
+    let chosen = load_settings(&dir).eth_rpcs;
+    let url = node_url(&state)?;
+    let chain_id = chain_id_for(&url)?;
+    let pin = pin_for(&String::from_utf8_lossy(&chain_id))?.ok_or(NOT_AVAILABLE)?;
+    ok((eth_rpcs_for(&pin, &chosen), !chosen.is_empty()))
+}
+
 /// The pinned bridge for the chain this wallet is on, with the asset looked up on the node.
 /// Also pushes the Tor setting into the bridge crate: its sidecar and Ethereum requests go
 /// through the same proxy as the rest of the bridge, and reach a local address directly.
@@ -337,7 +371,7 @@ fn bridge(state: &State<AppState>) -> Result<Bridge, String> {
         settle_margin_secs: pin.settle_margin_secs,
         max_payout_window_secs: 0, // a sidecar's rule; the wallet signs no payouts
     };
-    let client = zu::Client { cfg, sidecars: pin.sidecars.clone(), eth: pin.eth_rpcs.iter().map(|u| zu::Eth::new(u)).collect() };
+    let client = zu::Client { cfg, sidecars: pin.sidecars.clone(), eth: eth_rpcs_for(&pin, &load_settings(&dir).eth_rpcs).iter().map(|u| zu::Eth::new(u)).collect() };
     Ok(Bridge { pin, client, zc, url })
 }
 
@@ -444,6 +478,9 @@ pub(crate) struct UsdtDeposit {
     /// deposit: it will not arrive). The first two and the last come from this wallet's own
     /// Ethereum node, the others from the bridge.
     deposits: serde_json::Value,
+    /// The newest Ethereum block that is final, when the wallet's node could be asked: a
+    /// payment's age is counted from it.
+    finalized_block: Option<u64>,
 }
 
 /// The rows for payments the bridge does not list yet. `listed` holds the `(tx, log index)`
@@ -510,10 +547,12 @@ pub(crate) async fn usdt_deposit_address(state: State<'_, AppState>) -> R<UsdtDe
     // Payments the bridge has not listed yet, as this wallet's own Ethereum node reports
     // them, so a payment shows up when it is made and not a quarter of an hour later. This
     // is a progress display only; if the node cannot be asked the list is just shorter.
+    let mut finalized_block = None;
     if let Some(list) = deposits.as_array_mut() {
         let tokens: Vec<zu::EthAddress> = b.pin.tokens.iter().map(|t| t.token).collect();
         let recent = b.client.recent_transfers(&addr, &tokens, DEPOSIT_LOOKBACK_BLOCKS).or_else(|_| b.client.recent_transfers(&addr, &tokens, DEPOSIT_LOOKBACK_SHORT));
         if let Ok((fin, seen)) = recent {
+            finalized_block = Some(fin);
             let listed: std::collections::HashSet<(String, u64)> =
                 list.iter().filter_map(|d| Some((d["tx"].as_str()?.trim_start_matches("0x").to_ascii_lowercase(), d["log_index"].as_u64()?))).collect();
             let mut cache: std::collections::HashMap<zu::EthAddress, Option<(String, String, u128, u64, u64)>> = Default::default();
@@ -531,7 +570,7 @@ pub(crate) async fn usdt_deposit_address(state: State<'_, AppState>) -> R<UsdtDe
             list.extend(unlisted_rows(&seen, fin, &listed, &mut terms_of));
         }
     }
-    ok(UsdtDeposit { address: format!("0x{}", hex::encode(addr)), watching, sidecars: b.pin.sidecars.len(), deposits })
+    ok(UsdtDeposit { address: format!("0x{}", hex::encode(addr)), watching, sidecars: b.pin.sidecars.len(), deposits, finalized_block })
 }
 
 /// A coin back to its token: burn-lock `amount` of the coin and ask the bridge to pay `to`

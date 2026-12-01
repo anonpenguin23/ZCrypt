@@ -340,6 +340,8 @@ export interface UsdtDeposit {
   watching: number;
   sidecars: number;
   deposits: UsdtDepositSeen[];
+  /** The newest final Ethereum block, when known: a payment's age is counted from it. */
+  finalized_block?: number | null;
 }
 export interface UsdtRedeem {
   index: number;

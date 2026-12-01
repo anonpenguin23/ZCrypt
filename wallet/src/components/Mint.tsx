@@ -88,11 +88,11 @@ export default function Mint({ onMinted }: { onMinted: () => void }) {
 
   return (
     <div>
-      <h2 className="view-title">💎 Mint</h2>
+      <h2 className="view-title">Mint</h2>
 
       {mine.length > 0 && (
         <div className="card" style={{ maxWidth: 560, margin: "0 auto 1.2rem" }}>
-          <h2>🏷️ Assets you mint</h2>
+          <h2>Assets you mint</h2>
           <div style={{ fontSize: "0.82rem", opacity: 0.7, marginBottom: "0.6rem" }}>
             Tickers you registered — your wallet holds the mint capability (derived from your seed), so you can
             mint more of these anytime.
@@ -112,7 +112,7 @@ export default function Mint({ onMinted }: { onMinted: () => void }) {
       )}
 
       <div id="mint-asset-form" className="card" style={{ maxWidth: 560, margin: "0 auto" }}>
-        <h2>🪙 Mint a new ZRC20 asset</h2>
+        <h2>Mint a new ZRC20 asset</h2>
         <div style={{ fontSize: "0.82rem", opacity: 0.7, marginBottom: "0.6rem" }}>
           Register a ticker and issue it to yourself. Tickers are <b>first-mint-wins</b> and{" "}
           <b>case-insensitive</b> (<code>zBTC</code> = <code>ZBTC</code> = <code>zbtc</code>). When you're the
@@ -168,7 +168,7 @@ export default function Mint({ onMinted }: { onMinted: () => void }) {
         {aErr && <div className="msg err">{aErr}</div>}
         {aOk && <div className="msg ok">{aOk}</div>}
         <button className="btn-primary btn-block" disabled={aBusy} onClick={mintAsset}>
-          {aBusy ? "Registering + minting…" : "🪙 Mint asset"}
+          {aBusy ? "Registering + minting…" : "Mint asset"}
         </button>
       </div>
 

@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from "react";
 import { call, fmt, fmtAsset, trunc, copySensitive, clearSensitiveClipboard, noteActivity, LOCKED_EVENT, usdtRedeemProgress, usdtRedeems, type RewardNotice } from "./lib/api";
 import { listen } from "@tauri-apps/api/event";
 import Balance from "./components/Balance";
+import Fog from "./components/Fog";
 import Send from "./components/Send";
 import Receive from "./components/Receive";
 import History from "./components/History";
@@ -36,7 +37,7 @@ interface PendingSecret {
   created: number;
 }
 
-const VERSION = "0.2.7";
+const VERSION = "0.2.9";
 
 export default function App() {
   const [mode, setMode] = useState<Mode>("loading");
@@ -160,6 +161,9 @@ export default function App() {
     let stepping = false;
     const told = new Set<number>();
     let first = true;
+    let ticks = 0;
+    let btcFirst = true;
+    const btcSeen = new Map<string, number>();
     const tick = async () => {
       if (stepping) return;
       stepping = true;
@@ -184,6 +188,24 @@ export default function App() {
         if ((s.zbtc_maturing ?? 0) > 0) await call<string>("bridge_mature");
       } catch {
         /* best effort */
+      }
+      // Bitcoin arriving at the deposit address, once a minute: say so when a payment is
+      // first seen and when it confirms. What was there when the wallet opened is not news.
+      if (ticks++ % 4 === 0) {
+        try {
+          const r = await call<{ payments: { txid: string; vout: number; sats: number; block_height: number | null }[] }>("btc_received");
+          for (const p of r.payments) {
+            const key = `${p.txid}:${p.vout}`;
+            const was = btcSeen.get(key);
+            const conf = p.block_height != null ? 1 : 0;
+            if (!btcFirst && was === undefined) toast("Bitcoin on its way", `${fmtAsset(p.sats, 8)} BTC seen on Bitcoin. Follow it in History.`);
+            if (!btcFirst && conf > 0 && (was === undefined || was === 0)) toast("Bitcoin received", `${fmtAsset(p.sats, 8)} BTC is in this wallet`);
+            btcSeen.set(key, conf);
+          }
+          btcFirst = false;
+        } catch {
+          /* no Bitcoin server set, or not reachable */
+        }
       }
       stepping = false;
     };
@@ -234,9 +256,9 @@ export default function App() {
       if (found > 0) {
         toast("Wallet Restored", `Recovered ${found} coin${found === 1 ? "" : "s"} from the chain.`);
       } else if (found === 0) {
-        toast("Wallet Restored", "Account ready — no coins found yet. If you expect a balance, set your node in Settings and tap 🔄 Refresh.");
+        toast("Wallet Restored", "Account ready — no coins found yet. If you expect a balance, set your node in Settings and tap Refresh.");
       } else {
-        toast("Wallet Restored", "Account ready. Couldn't reach a node to scan for coins — set it in Settings, then tap 🔄 Refresh.");
+        toast("Wallet Restored", "Account ready. Couldn't reach a node to scan for coins — set it in Settings, then tap Refresh.");
       }
     } catch (e) {
       setErr(String(e));
@@ -302,6 +324,7 @@ export default function App() {
   if (mode === "loading") {
     return (
       <div className="app">
+        <Fog />
         <div className="gate">
           <div className="spinner" />
           <div>Loading ZCrypt Wallet…</div>
@@ -313,11 +336,12 @@ export default function App() {
   if (mode !== "ready") {
     return (
       <div className="app">
+        <Fog />
         <div className="main">
           <div className="gate">
             <div className="logo-big"><svg viewBox="0 0 40 40" fill="none" aria-hidden><path d="M9 10h22L9 30h22" stroke="currentColor" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" /></svg></div>
             <h1>ZCrypt Wallet</h1>
-            <div className="tagline">Post-Quantum • Private • Zero-Knowledge</div>
+            <div className="tagline">Post-quantum · private · zero-knowledge</div>
 
             {mode === "choose" && (
               <div className="password-form">
@@ -329,9 +353,9 @@ export default function App() {
                   Restore from Seed Phrase
                 </button>
                 <div className="feature-chips">
-                  <span className="chip">🔐 Post-Quantum Keys</span>
-                  <span className="chip">⚡ Plonky3 ZK Proofs</span>
-                  <span className="chip">🌐 BFT Consensus</span>
+                  <span className="chip">Post-Quantum Keys</span>
+                  <span className="chip">Plonky3 ZK Proofs</span>
+                  <span className="chip">BFT Consensus</span>
                 </div>
               </div>
             )}
@@ -385,7 +409,7 @@ export default function App() {
 
             {mode === "seed" && (
               <div className="password-form" style={{ maxWidth: 640 }}>
-                <h2 style={{ color: "var(--color-cyan)" }}>🔑 Your Recovery Phrase</h2>
+                <h2 style={{ color: "var(--color-cyan)" }}>Your Recovery Phrase</h2>
                 <p className="warn">Write these 24 words down and store them offline. They are the ONLY way to recover this wallet.</p>
                 <div className="seed-grid">
                   {seedPhrase.split(/\s+/).map((w, i) => (
@@ -400,7 +424,7 @@ export default function App() {
                   style={copiedSeed ? { background: "var(--color-green)", color: "var(--color-bg)", borderColor: "var(--color-green)" } : undefined}
                   onClick={() => { copySensitive(seedPhrase); setCopiedSeed(true); setTimeout(() => setCopiedSeed(false), 1800); }}
                 >
-                  {copiedSeed ? "✓ Copied (clipboard clears in 60 s)" : "📋 Copy phrase"}
+                  {copiedSeed ? "✓ Copied (clipboard clears in 60 s)" : "Copy phrase"}
                 </button>
                 <ul className="danger-list">
                   <li>Never share your phrase with anyone.</li>
@@ -445,6 +469,7 @@ export default function App() {
   const tabs: Tab[] = ["balance", "buy", "send", "receive", "swap", "history", "mint", "rewards", "settings"];
   return (
     <div className="app">
+        <Fog />
       <header className="header">
         <div className="brand">
           <span className="logo-symbol"><svg viewBox="0 0 40 40" fill="none" aria-hidden><path d="M9 10h22L9 30h22" stroke="currentColor" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" /></svg></span>
@@ -452,7 +477,7 @@ export default function App() {
           <span className="version">v{VERSION}</span>
         </div>
         <div className="header-right">
-          <span className="balance-pill">Balance: {fmt(balance)} ZCRYPT</span>
+          <span className="balance-pill"><i aria-hidden="true" />{fmt(balance)} <b>ZCRYPT</b></span>
         </div>
       </header>
 
@@ -464,7 +489,7 @@ export default function App() {
             </button>
           ))}
         </div>
-        <button className="btn-lock" onClick={lock}>🔒 Lock</button>
+        <button className="btn-lock" onClick={lock}>Lock</button>
       </nav>
 
       {health?.save_error && (
@@ -480,7 +505,7 @@ export default function App() {
       {secrets.length > 0 && (
         <div className="card" style={{ margin: "0.6rem 1rem 0", borderLeft: "3px solid var(--color-amber, #d99a00)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <b>🔑 {secrets.length} secret{secrets.length === 1 ? "" : "s"} waiting for you</b>
+            <b>{secrets.length} secret{secrets.length === 1 ? "" : "s"} waiting for you</b>
             <span style={{ fontSize: "0.74rem", color: "var(--color-text-dim)" }}>
               bearer tokens and stealth notes are the ONLY copy of that money: hand them over, then dismiss
             </span>
@@ -533,7 +558,7 @@ export default function App() {
           <Send active={tab === "send"} onSent={refresh} onHistory={() => setTab("history")} toast={toast} />
         </div>
         <div style={{ display: tab === "history" ? "block" : "none" }}>
-          <History active={tab === "history"} />
+          <History active={tab === "history"} onChanged={(m) => { refresh(); toast("Done", m); }} />
         </div>
         <div style={{ display: tab === "mint" ? "block" : "none" }}>
           <Mint onMinted={() => { refresh(); toast("Minted", "The new asset is in your portfolio and under Send."); }} />
@@ -561,7 +586,7 @@ export default function App() {
       <div className="toast-stack">
         {toasts.map((t) => (
           <div className="toast" key={t.id}>
-            <div className="t-title">💰 {t.title}</div>
+            <div className="t-title">{t.title}</div>
             <div>{t.body}</div>
           </div>
         ))}

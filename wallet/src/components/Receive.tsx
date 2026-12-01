@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type DragEvent } from "react";
 import QRCode from "qrcode";
-import { listen } from "@tauri-apps/api/event";
-import { call, copySensitive, fmtAsset, toBaseAsset, usdtDepositAddress, usdtInfo, type UsdtInfo } from "../lib/api";
+import { call, copySensitive, fmtAsset, usdtDepositAddress, usdtInfo, type UsdtInfo } from "../lib/api";
+import BtcToZbtc from "./BtcToZbtc";
 import { CopyButton } from "./Share";
 import Success from "../mobile/Success";
 import Waiting from "../mobile/Waiting";
@@ -141,44 +141,6 @@ export default function Receive({
   const [eth, setEth] = useState("");
   const [ethErr, setEthErr] = useState("");
   const tokenNames = bridge ? bridge.tokens.map((t) => t.symbol).join(" / ") : "";
-  // Turning BTC into zBTC, from the Bitcoin tile.
-  const [shieldAmt, setShieldAmt] = useState("");
-  const [shieldBusy, setShieldBusy] = useState(false);
-  const [shieldErr, setShieldErr] = useState("");
-  const [progress, setProgress] = useState<{ percent: number; phase: string } | null>(null);
-  useEffect(() => {
-    const un = listen<{ percent: number; phase: string }>("swap-progress", (e) => setProgress(e.payload));
-    return () => {
-      un.then((f) => f());
-    };
-  }, []);
-  // A changed reserve key is refused by the backend. The new key is offered for explicit
-  // acceptance only when the error is of that kind (it names the key in parentheses).
-  const reserveKeyOffer = shieldErr.includes("RESERVE-KEY-CHANGED") ? (shieldErr.match(/reserve key \(([0-9a-f]{66})\)/)?.[1] ?? "") : "";
-
-  async function shield() {
-    setShieldErr("");
-    let sats = 0;
-    try {
-      sats = toBaseAsset(shieldAmt, 8);
-    } catch {
-      /* reported below */
-    }
-    if (sats <= 0) return setShieldErr("Enter a BTC amount.");
-    setShieldBusy(true);
-    setProgress({ percent: 0, phase: "Starting…" });
-    try {
-      await call<number>("swap_shield_btc", { zbtcAmount: sats, btc: shieldAmt.trim() });
-      onChanged(`${shieldAmt.trim()} BTC is now zBTC`);
-      setShieldAmt("");
-    } catch (e) {
-      setShieldErr(String(e instanceof Error ? e.message : e));
-    } finally {
-      setShieldBusy(false);
-      setTimeout(() => setProgress(null), 1200);
-    }
-  }
-
   // Drop zone
   const [blob, setBlob] = useState("");
   const [busy, setBusy] = useState(false);
@@ -631,7 +593,7 @@ export default function Receive({
           <div className="rx-sheet">
             <div className="eyebrow">Bitcoin chain · bc1</div>
             <h3>Bitcoin address</h3>
-            <p>Real bitcoin. Bitcoin sent here stays bitcoin in this wallet until you turn it into zBTC below, or send it out under Send.</p>
+            <p>Real bitcoin. Bitcoin sent here stays bitcoin in this wallet until you turn it into zBTC below, or send it out under Send. History shows it arriving.</p>
             <div className="rx-addr" title={btcAddr}>{btcAddr || "Loading…"}</div>
             <div className="rx-row">
               {btcAddr && <CopyButton text={btcAddr} label="Copy address" />}
@@ -640,41 +602,7 @@ export default function Receive({
             <div className="rx-fine">Restored by the same phrase.</div>
             <div className="rx-rule" />
             <div className="rx-key-label">Turn BTC into zBTC</div>
-            <p>Locks this much of your BTC on Bitcoin and gives you the same amount of private zBTC.</p>
-            <input value={shieldAmt} onChange={(e) => setShieldAmt(e.target.value)} inputMode="decimal" placeholder="Amount in BTC, for example 0.05" disabled={shieldBusy} />
-            {shieldErr && <div className="msg err">{shieldErr.replace("RESERVE-KEY-CHANGED: ", "")}</div>}
-            {reserveKeyOffer && (
-              <button
-                className="btn-link"
-                type="button"
-                onClick={() =>
-                  call<boolean>("bridge_accept_reserve_key", { pkHex: reserveKeyOffer })
-                    .then(() => setShieldErr(""))
-                    .catch((e) => setShieldErr(String(e)))
-                }
-              >
-                I have confirmed the rotation: trust the new reserve key
-              </button>
-            )}
-            {progress && (
-              <div className="flow-live">
-                <div className="flow-live-head">
-                  <span>{progress.phase}</span>
-                  <span>{progress.percent}%</span>
-                </div>
-                <div className="flow-bar">
-                  <div className="flow-bar-fill" style={{ width: `${progress.percent}%` }} />
-                </div>
-              </div>
-            )}
-            <div className="rx-row">
-              <button className="rx-recover" type="button" disabled={shieldBusy} onClick={shield}>
-                {shieldBusy ? "Turning BTC into zBTC…" : "Turn into zBTC"}
-              </button>
-            </div>
-            <div className="rx-row">
-              <button className="btn-link" type="button" onClick={onHistory}>Follow it in History</button>
-            </div>
+            <BtcToZbtc onDone={onChanged} onHistory={onHistory} />
           </div>
         )}
 

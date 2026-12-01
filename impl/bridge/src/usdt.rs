@@ -1382,20 +1382,51 @@ impl Client {
         self.agreed(|eth, fin| Vault { eth, at: self.cfg.vault }.terms_at(token, fin, Some(fin)))
     }
 
+    /// How many of the wallet's Ethereum nodes must give the same answer: two, so one node
+    /// cannot lie on its own. A wallet with a single node (a test network on this machine)
+    /// has only that one.
+    fn needed(&self) -> usize {
+        self.eth.len().min(2)
+    }
+
+    /// One answer that [`Self::needed`] nodes give alike. The nodes are asked in order and a
+    /// node that does not answer (down, or refusing for now) is passed over, so one of them
+    /// being rate limited does not stop the wallet. A node that answers differently from
+    /// another is never passed over: that is a disagreement and nothing is believed.
     fn agreed<T: PartialEq>(&self, read: impl Fn(&Eth, u64) -> Result<T, String>) -> Result<T, String> {
         let mut got: Option<T> = None;
+        let mut same = 0usize;
+        let mut last = "no Ethereum node is configured".to_string();
         for eth in &self.eth {
-            if eth.chain_id()? != self.cfg.eth_chain_id {
-                return Err("an Ethereum node is on a different chain".into());
-            }
-            let v = read(eth, eth.finalized()?.0)?;
+            let answer = (|| -> Result<Option<T>, String> {
+                if eth.chain_id()? != self.cfg.eth_chain_id {
+                    return Ok(None);
+                }
+                read(eth, eth.finalized()?.0).map(Some)
+            })();
+            let v = match answer {
+                Ok(Some(v)) => v,
+                Ok(None) => return Err("an Ethereum node is on a different chain".into()),
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
             match &got {
                 Some(first) if *first != v => return Err("the Ethereum nodes disagree about the bridge".into()),
                 Some(_) => {}
                 None => got = Some(v),
             }
+            same += 1;
+            if same >= self.needed() {
+                break;
+            }
         }
-        got.ok_or_else(|| "no Ethereum node is configured".to_string())
+        match got {
+            Some(v) if same >= self.needed() => Ok(v),
+            Some(_) => Err(format!("only one Ethereum node answered, and two must agree: {last}")),
+            None => Err(last),
+        }
     }
 
     /// Ask for the tokens behind burn escrow `escrow_id` to be locked for `to`. Returns how many
@@ -1468,11 +1499,24 @@ impl Client {
         if self.eth.is_empty() {
             return Err("no Ethereum node is configured to check the payout against".into());
         }
+        // A node that cannot be reached at all is passed over. A node that answers must say
+        // the payout is locked: anything else from it, a refusal half way included, keeps
+        // the secret in the wallet. Two nodes must say yes.
         let mut expiry = u64::MAX;
+        let mut yes = 0usize;
+        let mut last = String::new();
         for e in &self.eth {
+            if let Err(why) = e.chain_id() {
+                last = why;
+                continue;
+            }
             expiry = expiry.min(payout_is_locked(e, &self.cfg, escrow_id, token, hashlock, to, amount, self.cfg.min_claim_window_secs / 2)?);
+            yes += 1;
+            if yes >= self.needed() {
+                return Ok(expiry);
+            }
         }
-        Ok(expiry)
+        Err(format!("too few Ethereum nodes answered to check the payout, and two must agree: {last}"))
     }
 
     /// Hand the secret to the sidecars so they collect the payout for the receiver (who may
@@ -1491,8 +1535,15 @@ impl Client {
 
     /// The payout as the first Ethereum node sees it now: 0 none, 1 locked, 2 paid, 3 released.
     pub fn payout_state(&self, escrow_id: &Hash) -> Result<VaultPayout, String> {
-        let eth = self.eth.first().ok_or("no Ethereum node is configured")?;
-        Vault { eth, at: self.cfg.vault }.payout(escrow_id)
+        // For showing progress only, so the first node that answers is enough.
+        let mut last = "no Ethereum node is configured".to_string();
+        for eth in &self.eth {
+            match (Vault { eth, at: self.cfg.vault }).payout(escrow_id) {
+                Ok(p) => return Ok(p),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 }
 

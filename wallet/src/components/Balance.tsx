@@ -94,8 +94,8 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
   return (
     <div>
       <div className="dash-head">
-        <h2 className="view-title" style={{ margin: 0 }}>💰 Portfolio</h2>
-        <button className="btn-secondary" onClick={refresh} disabled={spinning}>{spinning ? "⟳ Refreshing…" : "🔄 Refresh"}</button>
+        <h2 className="view-title" style={{ margin: 0 }}>Portfolio</h2>
+        <button className="btn-secondary" onClick={refresh} disabled={spinning}>{spinning ? "Refreshing…" : "Refresh"}</button>
       </div>
 
       <div className="asset-grid">
@@ -147,7 +147,7 @@ export default function Balance({ balance, onRefresh }: { balance: number; onRef
           ) : btc.connected ? (
             <>
               <div className="asset-amount">{btcFmt(btc.balance)}</div>
-              <div className="asset-sub">across all your addresses</div>
+              <div className="asset-sub">across all your addresses{btc.balance > 0 && " · turn it into zBTC under Receive or History"}</div>
             </>
           ) : (
             <>

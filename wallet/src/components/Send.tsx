@@ -276,12 +276,24 @@ export default function Send({
         if (!bridge || !bridge.available) throw new Error(`${outName} cannot be paid out right now${bridge?.reason ? `: ${bridge.reason}` : "."}`);
         if (base < bridge.min_amount) throw new Error(`The smallest amount that can go to Ethereum is ${fmtAsset(bridge.min_amount, bridge.decimals)} ${asset.ticker}.`);
         started = true;
+        const mine = ++run.current;
         setPhase({ kind: "busy", what: "to-eth" });
-        const r = await usdtRedeem(amount.trim().replace(",", "."), to, asset.ticker);
+        let r;
+        try {
+          r = await usdtRedeem(amount.trim().replace(",", "."), to, asset.ticker);
+        } catch (e) {
+          // The user may have left this screen to wait in History.
+          if (run.current === mine) throw e;
+          onSent();
+          loadAssets();
+          toast(`${outName} withdrawal`, errText(e));
+          return;
+        }
         setAmount("");
         setRecipient("");
         onSent();
         loadAssets();
+        if (run.current !== mine) return;
         setPhase({
           kind: "started",
           pretty: `${fmtAsset(r.receive, r.decimals || bridge.decimals)} ${outName}`,
@@ -437,6 +449,30 @@ export default function Send({
         />
       );
     }
+    if (phase.what === "to-eth") {
+      // The withdrawal is in History from its first step, so the wait can be spent there.
+      return (
+        <Waiting
+          icon="send"
+          title={copy.title}
+          subtitle={copy.subtitle}
+          hint="Keep the wallet open. You can leave this screen: History shows the progress."
+          foot={
+            <Btn
+              kind="secondary"
+              full
+              onClick={() => {
+                run.current++;
+                setPhase({ kind: "form" });
+                onHistory();
+              }}
+            >
+              Follow it in History
+            </Btn>
+          }
+        />
+      );
+    }
     return <Waiting icon="send" title={copy.title} subtitle={copy.subtitle} hint="Keep the wallet open." />;
   }
   if (phase.kind === "started") {
@@ -524,7 +560,7 @@ export default function Send({
 
   return (
     <div>
-      <h2 className="view-title">📤 Send</h2>
+      <h2 className="view-title">Send</h2>
       <div className="card" style={{ maxWidth: 640, margin: "0 auto" }}>
         <div className="field">
           <label>Asset</label>
@@ -577,7 +613,7 @@ export default function Send({
                 ? BLURB[deliver]
                 : extKind === "eth"
                 ? `Your ${asset.ticker} is burned and the same amount of ${outName}, minus the fee, is paid to the Ethereum address. Any address works, an exchange deposit address too. It takes about 20 minutes.`
-                : "Your zBTC is burned and the same amount of BTC is paid to the Bitcoin address. It takes as long as Bitcoin needs to confirm, usually under an hour."}
+                : "Your zBTC is burned and the same amount of BTC is paid to the Bitcoin address, minus the Bitcoin network fee for the payout (a few hundred sats, shown in History once it is paid). It takes as long as Bitcoin needs to confirm, usually under an hour."}
             </div>
           </div>
         )}
@@ -641,6 +677,14 @@ export default function Send({
               } catch {
                 /* still typing */
               }
+              // The fee and the smallest amount come from the bridge. When it cannot be
+              // read there are no numbers to show, and a payout would be refused.
+              if (!bridge.available)
+                return (
+                  <span className="usdt-fee" style={{ color: "var(--color-yellow)" }}>
+                    {outName} cannot be paid out right now, so the fee is not known{bridge.reason ? `: ${bridge.reason}` : "."} Your {asset.ticker} stays in this wallet. Try again in a few minutes.
+                  </span>
+                );
               return base > 0 ? (
                 <>
                   The address gets <b>{fmtAsset(Math.max(0, base - bridge.redeem_fee), bridge.decimals)} {outName}</b>
@@ -661,13 +705,13 @@ export default function Send({
         )}
         {!isBtc && !external && deliver !== "bearer" && (
           <div style={{ fontSize: "0.76rem", opacity: 0.62, margin: "-0.3rem 0 0.7rem" }}>
-            ⛽ A <b>0.01 ZCRYPT</b> gas fee is added automatically. ZCRYPT is the gas for everything —
+            A <b>0.01 ZCRYPT</b> gas fee is added automatically. ZCRYPT is the gas for everything —
             so keep a little on hand even to move zBTC or other assets. (Staking is free.)
           </div>
         )}
         {!isBtc && deliver === "bearer" && (
           <div style={{ fontSize: "0.76rem", opacity: 0.62, margin: "-0.3rem 0 0.7rem" }}>
-            ⛽ The file includes <b>0.01 ZCRYPT</b> gas so the recipient can claim it with an empty
+            The file includes <b>0.01 ZCRYPT</b> gas so the recipient can claim it with an empty
             wallet. Creating the file also spends <b>0.02 ZCRYPT</b> in gas.
           </div>
         )}
@@ -680,10 +724,10 @@ export default function Send({
             : isBtc
             ? "₿ Send BTC"
             : deliver === "bearer"
-            ? "💠 Create Bearer Coin"
+            ? "Create Bearer Coin"
             : external
-            ? `📤 Send as ${outName}`
-            : "📤 Send"}
+            ? `Send as ${outName}`
+            : "Send"}
         </button>
       </div>
     </div>

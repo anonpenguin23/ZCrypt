@@ -29,6 +29,8 @@ interface WalletSettings {
   btc_network: string;
   btc_selfcustody: boolean;
   esplora_url: string;
+  /** Ethereum servers of the owner's choosing. Empty or missing means the built-in ones. */
+  eth_rpcs?: string[];
   tor_enabled: boolean;
   tor_proxy: string;
   broadcast_jitter: boolean;
@@ -175,6 +177,31 @@ export default function Settings() {
     }
   }
   const [btcSaved, setBtcSaved] = useState(false);
+  // Ethereum (token bridge): the servers the wallet asks, one per line; empty uses the built-in ones.
+  const [ethRpcs, setEthRpcs] = useState("");
+  const [ethInUse, setEthInUse] = useState<string[]>([]);
+  const [ethSaved, setEthSaved] = useState(false);
+  const [ethErr, setEthErr] = useState("");
+  const loadEthInUse = () => call<[string[], boolean]>("eth_rpcs_in_use").then((r) => setEthInUse(r[0])).catch(() => setEthInUse([]));
+  useEffect(() => {
+    void loadEthInUse();
+  }, []);
+  async function saveEthereum() {
+    setEthErr("");
+    if (!full) return;
+    const list = ethRpcs.split(/[\s,]+/).map((u) => u.trim()).filter(Boolean);
+    const merged: WalletSettings = { ...full, eth_rpcs: list };
+    try {
+      await call("save_settings", { settings: merged });
+    } catch (e) {
+      setEthErr(String(e));
+      return;
+    }
+    setFull(merged);
+    setEthSaved(true);
+    setTimeout(() => setEthSaved(false), 1500);
+    void loadEthInUse();
+  }
   const [btcErr, setBtcErr] = useState("");
 
   useEffect(() => {
@@ -189,6 +216,7 @@ export default function Settings() {
         setAutoClaim(s.auto_first_claim !== false);
         setBtcNetwork(s.btc_network || "bitcoin");
         setEsploraUrl(s.esplora_url || "");
+        setEthRpcs((s.eth_rpcs ?? []).join("\n"));
         setSaleUrl(s.sale_url || "");
       })
       .catch(() => {});
@@ -208,6 +236,7 @@ export default function Settings() {
       btc_network: full?.btc_network ?? "bitcoin",
       btc_selfcustody: full?.btc_selfcustody ?? true,
       esplora_url: full?.esplora_url ?? "https://blockstream.info/api",
+      eth_rpcs: full?.eth_rpcs ?? [],
       tor_enabled: torEnabled,
       tor_proxy: torProxy.trim() || "127.0.0.1:9050",
       broadcast_jitter: jitter,
@@ -302,10 +331,10 @@ export default function Settings() {
 
   return (
     <div>
-      <h2 className="view-title">⚙️ Settings</h2>
+      <h2 className="view-title">Settings</h2>
 
       <div className="card">
-        <h2>🌐 Consensus Node</h2>
+        <h2>Consensus Node</h2>
         <div className="field" style={{ marginTop: "0.8rem" }}>
           <label>CometBFT RPC URL</label>
           <input value={nodeUrl} onChange={(e) => setNodeUrl(e.target.value)} placeholder="https://rpc.zcrypt.network" />
@@ -318,7 +347,7 @@ export default function Settings() {
         </div>
         <div style={{ display: "flex", gap: "0.6rem", alignItems: "center", flexWrap: "wrap" }}>
           <button className="btn-primary" onClick={saveNode}>{saved ? "✓ Saved" : "Save"}</button>
-          <button className="btn-secondary" onClick={checkNode}>{checking ? "Checking…" : "🔄 Test Connection"}</button>
+          <button className="btn-secondary" onClick={checkNode}>{checking ? "Checking…" : "Test Connection"}</button>
           <div style={{ marginLeft: "auto" }}>
             {status ? (
               status.connected ? (
@@ -339,11 +368,11 @@ export default function Settings() {
         <div style={{ fontSize: "0.8rem", marginTop: "0.6rem" }}>
           {pinned ? (
             <>
-              🔏 Signatures pinned to chain <code style={{ color: "var(--color-cyan)" }}>{pinned}</code>. The wallet
+              Signatures pinned to chain <code style={{ color: "var(--color-cyan)" }}>{pinned}</code>. The wallet
               refuses to sign for a node reporting any other chain id.
             </>
           ) : (
-            <>🔏 No chain pinned yet: the first node you connect to defines the chain your signatures bind to.</>
+            <>No chain pinned yet: the first node you connect to defines the chain your signatures bind to.</>
           )}
         </div>
         <div style={{ fontSize: "0.78rem", opacity: 0.6, marginTop: "0.9rem" }}>
@@ -399,7 +428,40 @@ export default function Settings() {
       </div>
 
       <div className="card" style={{ marginTop: "1.2rem" }}>
-        <h2>🧅 Tor Privacy</h2>
+        <h2>Ethereum</h2>
+        <div style={{ fontSize: "0.82rem", opacity: 0.75, marginBottom: "0.7rem" }}>
+          USDT and other tokens come in and go out through Ethereum. The wallet asks Ethereum servers about the bridge and
+          about your deposit address, and believes an answer only when <b>two servers give the same one</b>. A server that
+          is busy or refusing is skipped and the next one is asked.
+        </div>
+        <div className="field">
+          <label>Ethereum servers, one per line</label>
+          <textarea
+            rows={4}
+            value={ethRpcs}
+            onChange={(e) => setEthRpcs(e.target.value)}
+            placeholder={"Leave empty to use the built-in servers"}
+            spellCheck={false}
+            style={{ width: "100%", fontFamily: "var(--zc-font-mono)", fontSize: "0.8rem" }}
+          />
+          <div style={{ fontSize: "0.76rem", opacity: 0.6, marginTop: "0.3rem" }}>
+            Your own list replaces the built-in one. Give at least two, from different providers, each <code>https://</code> or{" "}
+            <code>.onion</code>. A key from a provider such as Infura or Alchemy works and is not refused the way free servers are.
+            {ethInUse.length > 0 && (
+              <>
+                {" "}In use now, in this order: {ethInUse.map((u) => u.replace(/^https?:\/\//, "").split("/")[0]).join(", ")}.
+              </>
+            )}
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: "0.6rem", alignItems: "center", flexWrap: "wrap" }}>
+          <button className="btn-primary" onClick={saveEthereum}>{ethSaved ? "✓ Saved" : "Save Ethereum settings"}</button>
+        </div>
+        {ethErr && <div className="msg err">{ethErr}</div>}
+      </div>
+
+      <div className="card" style={{ marginTop: "1.2rem" }}>
+        <h2>Tor Privacy</h2>
         <div style={{ fontSize: "0.82rem", opacity: 0.75, marginBottom: "0.7rem" }}>
           When enabled, the wallet reaches the node and the Esplora server <b>only through a local Tor proxy</b>, so the
           operators and anyone on the network path can't tie your IP to the coins you look up. <b>Off by default</b> so
@@ -472,7 +534,7 @@ export default function Settings() {
       </div>
 
       <div className="card" style={{ marginTop: "1.2rem" }}>
-        <h2>🔒 Session</h2>
+        <h2>Session</h2>
         <div className="field" style={{ marginTop: "0.8rem" }}>
           <label>Lock automatically</label>
           <select
@@ -513,7 +575,7 @@ export default function Settings() {
       </div>
 
       <div className="card" style={{ marginTop: "1.2rem" }}>
-        <h2>🔁 Wallet Index</h2>
+        <h2>Wallet Index</h2>
         <div style={{ fontSize: "0.82rem", opacity: 0.75, marginBottom: "0.7rem" }}>
           Rebuilds this wallet's local index of coins from the chain itself, starting at genesis. Handy after restoring
           on a new device or if the balance shown here ever disagrees with the chain.
@@ -547,7 +609,7 @@ export default function Settings() {
       <ViewKeyCard />
 
       <div className="card" style={{ marginTop: "1.2rem" }}>
-        <h2>🔑 Recovery Seed Phrase</h2>
+        <h2>Recovery Seed Phrase</h2>
         <p className="warn">Revealing your phrase exposes full control of your funds. Make sure no one is watching.</p>
         {!phrase ? (
           <div style={{ display: "flex", gap: "0.6rem", alignItems: "flex-end" }}>
@@ -560,7 +622,7 @@ export default function Settings() {
         ) : (
           <>
             <div className="mono-box" style={{ color: "var(--color-green)" }}>{phrase}</div>
-            <button className="copy-btn" style={{ marginTop: "0.6rem" }} onClick={() => copySensitive(phrase)}>📋 Copy (clipboard clears in 60 s)</button>
+            <button className="copy-btn" style={{ marginTop: "0.6rem" }} onClick={() => copySensitive(phrase)}>Copy (clipboard clears in 60 s)</button>
             <button className="btn-link" style={{ marginLeft: "0.8rem" }} onClick={() => setPhrase("")}>Hide</button>
           </>
         )}
@@ -568,7 +630,7 @@ export default function Settings() {
       </div>
 
       <div className="card" style={{ marginTop: "1.2rem" }}>
-        <h2>🧪 Prover self-test</h2>
+        <h2>Prover self-test</h2>
         <div style={{ fontSize: "0.8rem", opacity: 0.7, marginBottom: "0.6rem" }}>
           Every payment is a proof built on this device. This builds and checks one full-size
           transfer proof without touching your wallet or the network, so you know how long a
