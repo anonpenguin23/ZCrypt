@@ -54,7 +54,7 @@ export default function ReceiveScreen({
   const [pasted, setPasted] = useState(false);
   const [receiving, setReceiving] = useState<"coin" | "receipt">("coin");
   // Tokens that can be paid in from Ethereum (USDT, USDC), this wallet's Ethereum address
-  // for them, and whether the sheet with the fees and the deposits is open.
+  // for them, and whether the sheet with the fees is open.
   const [bridge, setBridge] = useState<UsdtToken[]>([]);
   const [eth, setEth] = useState("");
   const [deposit, setDeposit] = useState(false);
@@ -297,7 +297,7 @@ export default function ReceiveScreen({
           </div>
           {which === "eth" && (
             <Btn full kind="ghost" small onClick={() => { setFull(null); setDeposit(true); }}>
-              Fees and your deposits
+              Deposit fees
             </Btn>
           )}
           {which === "stealth" && (
@@ -311,14 +311,7 @@ export default function ReceiveScreen({
         </QrFull>
       )}
 
-      <DepositSheet
-        open={deposit}
-        onClose={() => setDeposit(false)}
-        onArrived={(msg) => {
-          toast("Deposit arrived", msg);
-          onReceived();
-        }}
-      />
+      <DepositSheet open={deposit} onClose={() => setDeposit(false)} />
 
       <Sheet open={listOpen} onClose={closeList} title="Shielded addresses">
         <p className="m-hint" style={{ marginTop: 0 }}>
