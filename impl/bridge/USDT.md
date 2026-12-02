@@ -215,6 +215,21 @@ provider, which `launch.sh bundle` checks. A witness node is optional in this se
 every deposit is already seen on both nodes. Starting sidecar C later means giving all three
 a witness first.
 
+**Another token while two sidecars run.** After `coin`, `register` and `enable` for the new
+token, the running sidecars find it at the vault by themselves, but they cannot assemble its
+key set: one of its three keys is the spare, which no server holds. Give each server the
+file `launch/<TICKER>-keyset.json` (public keys only) in its key set folder, which is
+`keysets` beside the state file:
+
+```bash
+docker exec zcrypt-usdt-sidecar mkdir -p /data/keysets
+docker cp zUSDC-keyset.json zcrypt-usdt-sidecar:/data/keysets/
+```
+
+A sidecar uses a file only when it is the set the coin is registered with on ZCrypt, so a
+wrong file is ignored. It reads the folder on its next look and then says it serves the
+token. Do not run `bundle` again for this: the servers already have their folders.
+
 
 On each server, the folder goes into `chain/usdt-sidecar/` and `docker compose up -d --build`
 starts the sidecar and its front door. The front door (Caddy) gets the HTTPS certificate

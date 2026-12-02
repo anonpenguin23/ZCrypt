@@ -219,7 +219,9 @@ cmd_enable() {
   # shellcheck disable=SC2086
   USDT_RELAYER_KEY_FILE="$DEPLOYER_KEY_FILE" "$ADMIN" enable $line $sigs 2> "$OUT/enable.log" | tee "$OUT/$TICKER-enabled.tmp" || { cat "$OUT/enable.log" >&2; die "the vault did not take it"; }
   mv "$OUT/$TICKER-enabled.tmp" "$OUT/$TICKER-enabled"
-  echo "Next: ./launch.sh bundle"
+  echo "Next, on a first launch: ./launch.sh bundle"
+  echo "For another token on servers that already run: copy $OUT/$TICKER-keyset.json into each"
+  echo "server's key set folder (impl/bridge/USDT.md, \"Another token while two sidecars run\")."
 }
 
 cmd_bundle() {

@@ -33,6 +33,11 @@
 //!                             is derived from it; the other sidecars' keys are asked of them
 //!                             and accepted only if together they are the asset's key set.
 //!   USDT_MINT_THRESHOLD       how many sidecars sign a mint (default 2)
+//!   USDT_KEYSET_DIR           default <folder of the state>/keysets. A coin whose key set
+//!                             holds a key no running sidecar has (a spare kept offline) is
+//!                             learned from a file here: `{"threshold": 2, "pubkeys": [hex…]}`,
+//!                             any name ending in .json. A file is used only when it is the
+//!                             set the coin is registered with on ZCrypt.
 //!   USDT_VAULT_KEY_FILE       this sidecar's vault signing key, 64 hex
 //!   USDT_RELAYER_KEY_FILE     an Ethereum key with a little ETH: it pays for sweeps and payouts
 //!   USDT_GAS_PHRASE_FILE      a ZCrypt wallet phrase holding a little ZCRYPT: it pays mint fees
@@ -362,6 +367,8 @@ struct Settings {
     rules_ack: Option<EthAddress>,
     rules_code_ack: Option<[u8; 32]>,
     rules_ack_path: PathBuf,
+    /// Key sets given as files, for a coin whose set the running sidecars cannot assemble.
+    keyset_dir: PathBuf,
 }
 
 /// Why nothing is signed because of the rules the vault runs, while that is so.
@@ -613,27 +620,47 @@ impl App {
             return Ok(());
         }
         let saved = self.state.lock().unwrap().keysets.get(&asset_id.to_string()).cloned();
-        let pubkeys: Vec<Vec<u8>> = match saved {
-            Some(list) => list.iter().filter_map(|k| hex::decode(k).ok()).collect(),
-            None => {
+        let assembled: Result<Vec<Vec<u8>>, String> = match saved {
+            Some(list) => Ok(list.iter().filter_map(|k| hex::decode(k).ok()).collect()),
+            None => (|| {
                 let mut keys = vec![self.side.mint_pubkey(asset_id)];
                 for p in &self.set.peers {
                     let url = format!("{}/mint-key/{asset_id}", p.trim_end_matches('/'));
                     let v: Value = ureq::get(&url).timeout(Duration::from_secs(20)).call().map_err(|e| format!("waiting for {p} to report its key for asset {asset_id}: {e}"))?.into_json().map_err(|e| e.to_string())?;
                     keys.push(v["pubkey"].as_str().and_then(|k| hex::decode(k).ok()).ok_or("a peer reported a malformed key")?);
                 }
-                keys
-            }
+                Ok(keys)
+            })(),
         };
-        let keyset = MintKeySet::new(self.threshold, pubkeys);
-        if hex::encode(keyset.commitment()) != authority {
-            return Err(format!("asset {asset_id} is not minted by the sidecars' keys for it"));
-        }
+        let fits = |k: &MintKeySet| hex::encode(k.commitment()) == authority;
+        let keyset = match assembled.map(|pubkeys| MintKeySet::new(self.threshold, pubkeys)) {
+            Ok(k) if fits(&k) => k,
+            // The set may hold a key no running sidecar has (a spare kept offline), so it
+            // cannot be asked for. Then it is read from a file, and believed on the same
+            // terms: only if it is the set the asset is registered with.
+            first => match self.keyset_from_files().into_iter().find(|k| k.threshold == self.threshold && fits(k)) {
+                Some(k) => k,
+                None => return Err(first.err().unwrap_or_else(|| format!("asset {asset_id} is not minted by the sidecars' keys for it, and no file in {} is its key set", self.set.keyset_dir.display()))),
+            },
+        };
         self.side.set_keyset(asset_id, keyset.clone())?;
         let mut st = self.state.lock().unwrap();
         st.keysets.insert(asset_id.to_string(), keyset.pubkeys.iter().map(hex::encode).collect());
         self.persist(&st);
         Ok(())
+    }
+
+    /// Every well-formed key set in the key set folder. None of them is trusted by itself.
+    fn keyset_from_files(&self) -> Vec<MintKeySet> {
+        let Ok(dir) = std::fs::read_dir(&self.set.keyset_dir) else { return Vec::new() };
+        dir.flatten()
+            .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|f| {
+                let v: Value = serde_json::from_str(&std::fs::read_to_string(f.path()).ok()?).ok()?;
+                let pubkeys = v["pubkeys"].as_array()?.iter().map(|k| k.as_str().and_then(|k| hex::decode(k).ok())).collect::<Option<Vec<_>>>()?;
+                Some(MintKeySet::new(v["threshold"].as_u64()? as u32, pubkeys))
+            })
+            .collect()
     }
 
     /// The carried tokens this sidecar serves.
@@ -1731,6 +1758,8 @@ fn main() {
     let rules_ack_path = PathBuf::from(env("USDT_RULES_ACK_FILE", &format!("{}.rules-ack", state_path.display())));
     let rules_code_ack = var("USDT_VAULT_RULES_CODE").map(|v| h32(&v).unwrap_or_else(|| die("USDT_VAULT_RULES_CODE must be 64 hex characters")));
 
+    let keyset_dir = PathBuf::from(env("USDT_KEYSET_DIR", &state_path.parent().unwrap_or(std::path::Path::new(".")).join("keysets").display().to_string()));
+
     let app = Arc::new(App {
         set: Settings {
             peers: env("USDT_PEERS", "").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
@@ -1750,6 +1779,7 @@ fn main() {
             rules_ack,
             rules_code_ack,
             rules_ack_path,
+            keyset_dir,
         },
         side,
         state: Mutex::new(state),
