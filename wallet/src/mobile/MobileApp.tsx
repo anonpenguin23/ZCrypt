@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { listen } from "@tauri-apps/api/event";
 import { appVisibility, call, clearSensitiveClipboard, LOCKED_EVENT } from "../lib/api";
 import { authError, Icon, IconName, lockMessage, PinPad, Sheet } from "./ui";
+import Fog from "../components/Fog";
 import Onboarding from "./Onboarding";
 import Lock from "./Lock";
 import Home from "./Home";
@@ -70,7 +71,11 @@ interface PinRequest {
 export default function MobileApp() {
   const [phase, setPhase] = useState<Phase>("loading");
   const [status, setStatus] = useState<AuthStatus>(EMPTY);
-  const [tab, setTab] = useState<Tab>("home");
+  // `?tab=send` opens the browser preview on that tab (development builds only).
+  const [tab, setTab] = useState<Tab>(() => {
+    const asked = import.meta.env.DEV ? new URLSearchParams(window.location.search).get("tab") : null;
+    return asked === "send" || asked === "receive" || asked === "history" ? asked : "home";
+  });
   const [toasts, setToasts] = useState<{ id: number; title: string; body?: string }[]>([]);
   const [incoming, setIncoming] = useState<string[]>([]);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -289,6 +294,7 @@ export default function MobileApp() {
   return (
     <AuthContext.Provider value={api}>
       <div className="m-app">
+        <Fog fps={15} />
         {phase === "loading" && <div className="m-gate" />}
         {(phase === "onboard" || phase === "adopt") && <Onboarding adopt={phase === "adopt"} onDone={unlocked} />}
         {phase === "lock" && <Lock onUnlocked={unlocked} onForgotten={() => refreshStatus().catch(() => {}).then(() => setPhase("onboard"))} />}

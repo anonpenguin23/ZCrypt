@@ -189,6 +189,8 @@ export interface FinishedFlow {
   /** Unix seconds, or 0 when not known. */
   when: number;
   node: ReactNode;
+  /** What it shows as its amount, e.g. "+98 zUSDT": History drops its own row for the same credit. */
+  amount: string;
 }
 
 /**
@@ -410,7 +412,7 @@ export default function BridgeActivity({
   const live = onFinished ? rows.filter((r) => !(r.tone === "ok" && !r.actions)) : rows;
   const doneSig = done.map((r) => `${r.key}@${Math.round((r.when ?? 0) / 600)}:${r.detail}`).join("|") + `#${ethChain ?? ""}`;
   useEffect(() => {
-    onFinished?.(done.map((r) => ({ key: r.key, when: r.when ?? 0, node: <FlowRow key={r.key} r={r} ethChain={ethChain} /> })));
+    onFinished?.(done.map((r) => ({ key: r.key, when: r.when ?? 0, amount: r.amount, node: <FlowRow key={r.key} r={r} ethChain={ethChain} /> })));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doneSig]);
   rows.length = 0;

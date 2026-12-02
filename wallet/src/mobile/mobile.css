@@ -1639,3 +1639,339 @@
   color: var(--text);
   font-variant-numeric: tabular-nums;
 }
+
+/* =====================================================================================
+   The website's look on the phone (2026-12), the same one the desktop wallet wears: its
+   fog behind everything, glass panels, tight white headlines, white pill buttons that
+   turn cyan under the thumb, and small mono labels. Everything here restyles what is
+   above; nothing is laid out anew.
+   ===================================================================================== */
+:root[data-shell="mobile"] {
+  --text: #ffffff;
+  --text-2: #d6dce7;
+  --text-3: #a4adbe;
+  --line: rgba(255, 255, 255, 0.12);
+  --line-strong: rgba(255, 255, 255, 0.22);
+  --glass: rgba(11, 15, 24, 0.62);
+  --glass-2: rgba(20, 26, 40, 0.6);
+  --glass-bar: rgba(6, 8, 15, 0.62);
+}
+.m-app {
+  background-image: none;
+  isolation: isolate;
+}
+.m-app > .fog {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+}
+.m-app > .m-screen,
+.m-app > .m-gate {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------- headlines and labels ---------- */
+.m-title {
+  font-size: 38px;
+  font-weight: 700;
+  letter-spacing: -0.05em;
+  line-height: 0.96;
+  color: var(--text);
+}
+.m-title.small {
+  font-size: 26px;
+  letter-spacing: -0.04em;
+}
+.m-title em,
+.m-rx h2 em,
+.m-done-title em {
+  font-family: var(--zc-font-serif);
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.03em;
+}
+.m-sheet-title,
+.m-done-title,
+.m-rx h2 {
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  color: var(--text);
+}
+.m-section,
+.m-hero-label,
+.m-field > label,
+.m-rx-kicker {
+  font-family: var(--zc-font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.m-whitelisted,
+.m-tag {
+  font-family: var(--zc-font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--zc-cyan-soft);
+  border: 1px solid rgba(53, 224, 255, 0.35);
+  background: rgba(53, 224, 255, 0.06);
+  border-radius: 999px;
+}
+.m-tag {
+  padding: 5px 10px;
+}
+
+/* ---------- glass ---------- */
+.m-card,
+.m-list,
+.m-hero,
+.m-sheet,
+.m-rx-dock,
+.m-toast,
+.m-banner,
+.m-keybox {
+  background: var(--glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--line);
+}
+.m-card,
+.m-list {
+  border-radius: 22px;
+}
+.m-row + .m-row {
+  border-top-color: var(--line);
+}
+.m-hero {
+  border-radius: 26px;
+  border-color: rgba(53, 224, 255, 0.32);
+  background: linear-gradient(135deg, rgba(53, 224, 255, 0.13), rgba(109, 124, 255, 0.1)), var(--glass);
+}
+.m-hero::after {
+  display: none;
+}
+.m-hero-amount {
+  letter-spacing: -0.05em;
+  color: var(--text);
+}
+.m-hero-amount small,
+.m-hero-foot,
+.m-row .secondary,
+.m-rx-sub {
+  color: var(--text-3);
+}
+.m-hero-foot {
+  font-family: var(--zc-font-mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+}
+.m-sheet {
+  background: rgba(9, 12, 20, 0.86);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border-radius: 28px 28px 0 0;
+  border-width: 1px 0 0;
+  border-top-color: var(--line-strong);
+}
+.m-banner.ok {
+  border-color: rgba(61, 220, 151, 0.4);
+}
+.m-banner.warn {
+  border-color: rgba(255, 196, 87, 0.4);
+}
+.m-banner.bad {
+  border-color: rgba(255, 92, 108, 0.45);
+}
+
+/* ---------- buttons: white pill, cyan under the thumb ---------- */
+.m-btn,
+.m-action {
+  border-radius: 999px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  transition: transform 0.08s ease, background 0.2s ease, color 0.2s ease, border-color 0.2s ease, opacity 0.15s ease;
+}
+.m-btn.primary,
+.m-action.primary {
+  background: #ffffff;
+  color: #06080f;
+  border-color: #ffffff;
+}
+.m-btn.primary:active,
+.m-action.primary:active {
+  background: var(--zc-cyan);
+  border-color: var(--zc-cyan);
+  color: var(--zc-on-signal);
+}
+.m-btn.secondary,
+.m-action:not(.primary) {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+}
+.m-btn.secondary:active,
+.m-action:not(.primary):active {
+  border-color: var(--zc-cyan);
+  color: var(--zc-cyan);
+}
+.m-btn.ghost {
+  color: var(--zc-cyan-soft);
+}
+.m-btn.danger {
+  background: rgba(255, 92, 108, 0.1);
+  border-color: rgba(255, 92, 108, 0.4);
+}
+.m-btn.small {
+  border-radius: 999px;
+}
+.m-iconbtn {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line-strong);
+  color: var(--text-2);
+}
+.m-iconbtn:active {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: var(--zc-cyan);
+  color: var(--zc-cyan);
+}
+
+/* ---------- fields, chips, switches ---------- */
+.m-input-wrap,
+.m-textarea {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line-strong);
+  border-radius: 16px;
+}
+.m-input-wrap:focus-within,
+.m-textarea:focus {
+  border-color: var(--zc-cyan);
+  box-shadow: 0 0 0 3px rgba(53, 224, 255, 0.14);
+}
+.m-input.big {
+  letter-spacing: -0.04em;
+}
+.m-seg {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line);
+  border-radius: 999px;
+}
+.m-seg button {
+  border-radius: 999px;
+  color: var(--text-3);
+}
+.m-seg button.active {
+  background: #ffffff;
+  color: #06080f;
+  box-shadow: none;
+}
+.m-chip {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line);
+  color: var(--text-2);
+}
+.m-chip.active {
+  border-color: var(--zc-cyan);
+  background: rgba(53, 224, 255, 0.1);
+  color: var(--text);
+}
+.m-avatar {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--line);
+}
+.m-avatar.native {
+  border-color: transparent;
+}
+.m-avatar.soft {
+  background: rgba(53, 224, 255, 0.1);
+  border-color: rgba(53, 224, 255, 0.28);
+  color: var(--zc-cyan-soft);
+}
+
+/* ---------- tab bar: one sheet of glass ---------- */
+.m-tabs {
+  background: var(--glass-bar);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-top-color: var(--line);
+}
+.m-tab {
+  position: relative;
+  font-family: var(--zc-font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.m-tab.active {
+  color: var(--text);
+}
+.m-tab.active::before {
+  content: "";
+  position: absolute;
+  top: -6px;
+  left: 30%;
+  right: 30%;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--zc-cyan);
+}
+.m-tab svg {
+  width: 22px;
+  height: 22px;
+}
+
+/* ---------- lock, keypad, onboarding ---------- */
+.m-gate .m-title {
+  font-size: 34px;
+}
+.m-gate .m-sub {
+  color: var(--text-2);
+}
+.m-key {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--line);
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.m-key:active {
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #06080f;
+}
+.m-key.ghost,
+.m-key.ghost:active {
+  background: transparent;
+  border-color: transparent;
+  color: var(--zc-cyan-soft);
+}
+.m-pin-dot.on {
+  background: #ffffff;
+  border-color: #ffffff;
+}
+.m-seed div {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line);
+}
+
+/* ---------- receive ---------- */
+.m-rx-dock {
+  border-color: var(--line-strong);
+}
+.m-rx-tile {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line);
+}
+.m-rx-tile:active {
+  background: rgba(53, 224, 255, 0.1);
+  border-color: var(--zc-cyan);
+}

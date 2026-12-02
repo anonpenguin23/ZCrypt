@@ -399,7 +399,29 @@ fn main() {
             let from: i64 = std::env::var("USDT_ZC_START").ok().and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
             let tip = zc.height().unwrap_or_else(|e| die(&e));
             let leaves = zc.leaves().unwrap_or_else(|e| die(&e));
-            let coins = zcrypt_coins_received(&zc, &account, from, tip).unwrap_or_else(|e| die(&e));
+            // Many blocks through a public node: read them a stretch at a time, and try a
+            // stretch again when the node does not answer, instead of losing the whole scan.
+            let mut coins = vec![];
+            let mut at = from;
+            while at <= tip {
+                let end = (at + 499).min(tip);
+                let mut tries = 0u64;
+                loop {
+                    match zcrypt_coins_received(&zc, &account, at, end) {
+                        Ok(found) => break coins.extend(found),
+                        Err(e) if tries < 8 => {
+                            tries += 1;
+                            eprintln!("usdt_admin: blocks {at} to {end}: {e}; trying again in {}s", 5 * tries);
+                            std::thread::sleep(std::time::Duration::from_secs(5 * tries));
+                        }
+                        Err(e) => die(&e),
+                    }
+                }
+                if (end - from) / 10_000 != (at - 1 - from).max(0) / 10_000 || end == tip {
+                    eprintln!("usdt_admin: looked for the fee coin up to block {end} of {tip}");
+                }
+                at = end + 1;
+            }
             // The newest coin still on the tree; an older one may have been spent already.
             let coin = coins.iter().rev().find(|c| c.value >= zcrypt_core::emission::MIN_FEE && leaves.contains(&c.commitment())).unwrap_or_else(|| {
                 die(&format!("no ZCRYPT coin for the fee was found from height {from}; send 1 ZCRYPT to {}", account.normal_address().to_bech32()))

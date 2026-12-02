@@ -54,7 +54,7 @@ export default function ReceiveScreen({
   const [pasted, setPasted] = useState(false);
   const [receiving, setReceiving] = useState<"coin" | "receipt">("coin");
   // Tokens that can be paid in from Ethereum (USDT, USDC), this wallet's Ethereum address
-  // for them, and whether the sheet with the fees and the deposits is open.
+  // for them, and whether the sheet with the fees is open.
   const [bridge, setBridge] = useState<UsdtToken[]>([]);
   const [eth, setEth] = useState("");
   const [deposit, setDeposit] = useState(false);
@@ -62,10 +62,23 @@ export default function ReceiveScreen({
   const load = useCallback(() => {
     call<string>("get_address").then(setNormal).catch(() => {});
     call<Stealth[]>("list_stealth_addresses").then(setStealth).catch(() => {});
+    // The tile is drawn at once from what the build itself knows (no server asked) and turns
+    // while the address is looked up. Waiting for the chain's answer first left the tile
+    // missing for the seconds that takes. The address is never shown from memory: it belongs
+    // to the wallet, and a phone can be given another wallet.
+    call<[string, string][]>("usdt_pinned_tokens")
+      .then((p) => setBridge((cur) => (cur.length > 0 ? cur : p.map(([ticker, symbol]) => ({ ticker, symbol }) as UsdtToken))))
+      .catch(() => {});
     usdtInfo()
       .then((i) => {
-        setBridge(i.tokens);
-        if (i.tokens.length > 0) usdtDepositAddress().then((d) => setEth(d.address)).catch(() => {});
+        // An answer with no tokens while the build lists some is a network that could not
+        // be reached: the tile stays. A network with no bridge says so in its reason.
+        if (i.tokens.length > 0) setBridge(i.tokens);
+        else if (/not available on this network/i.test(i.reason)) setBridge([]);
+        if (i.tokens.length > 0)
+          usdtDepositAddress()
+            .then((d) => setEth(d.address))
+            .catch(() => {});
       })
       .catch(() => {});
   }, []);
@@ -273,7 +286,7 @@ export default function ReceiveScreen({
             <button className="m-rx-tile" disabled={!eth} onClick={() => openTile("eth")}>
               <span className="m-rx-glyph d">$</span>
               <span className="m-rx-name">{tokens}</span>
-              <span className="m-rx-sub">{eth ? short(eth, 4, 4) : "…"}</span>
+              <span className="m-rx-sub">{eth ? short(eth, 4, 4) : <Spinner />}</span>
             </button>
           )}
         </div>
@@ -297,7 +310,7 @@ export default function ReceiveScreen({
           </div>
           {which === "eth" && (
             <Btn full kind="ghost" small onClick={() => { setFull(null); setDeposit(true); }}>
-              Fees and your deposits
+              Deposit fees
             </Btn>
           )}
           {which === "stealth" && (
@@ -311,14 +324,7 @@ export default function ReceiveScreen({
         </QrFull>
       )}
 
-      <DepositSheet
-        open={deposit}
-        onClose={() => setDeposit(false)}
-        onArrived={(msg) => {
-          toast("Deposit arrived", msg);
-          onReceived();
-        }}
-      />
+      <DepositSheet open={deposit} onClose={() => setDeposit(false)} />
 
       <Sheet open={listOpen} onClose={closeList} title="Shielded addresses">
         <p className="m-hint" style={{ marginTop: 0 }}>
