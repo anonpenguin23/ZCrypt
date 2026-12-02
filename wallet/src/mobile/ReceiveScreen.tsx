@@ -62,10 +62,23 @@ export default function ReceiveScreen({
   const load = useCallback(() => {
     call<string>("get_address").then(setNormal).catch(() => {});
     call<Stealth[]>("list_stealth_addresses").then(setStealth).catch(() => {});
+    // The tile is drawn at once from what the build itself knows (no server asked) and turns
+    // while the address is looked up. Waiting for the chain's answer first left the tile
+    // missing for the seconds that takes. The address is never shown from memory: it belongs
+    // to the wallet, and a phone can be given another wallet.
+    call<[string, string][]>("usdt_pinned_tokens")
+      .then((p) => setBridge((cur) => (cur.length > 0 ? cur : p.map(([ticker, symbol]) => ({ ticker, symbol }) as UsdtToken))))
+      .catch(() => {});
     usdtInfo()
       .then((i) => {
-        setBridge(i.tokens);
-        if (i.tokens.length > 0) usdtDepositAddress().then((d) => setEth(d.address)).catch(() => {});
+        // An answer with no tokens while the build lists some is a network that could not
+        // be reached: the tile stays. A network with no bridge says so in its reason.
+        if (i.tokens.length > 0) setBridge(i.tokens);
+        else if (/not available on this network/i.test(i.reason)) setBridge([]);
+        if (i.tokens.length > 0)
+          usdtDepositAddress()
+            .then((d) => setEth(d.address))
+            .catch(() => {});
       })
       .catch(() => {});
   }, []);
@@ -273,7 +286,7 @@ export default function ReceiveScreen({
             <button className="m-rx-tile" disabled={!eth} onClick={() => openTile("eth")}>
               <span className="m-rx-glyph d">$</span>
               <span className="m-rx-name">{tokens}</span>
-              <span className="m-rx-sub">{eth ? short(eth, 4, 4) : "…"}</span>
+              <span className="m-rx-sub">{eth ? short(eth, 4, 4) : <Spinner />}</span>
             </button>
           )}
         </div>

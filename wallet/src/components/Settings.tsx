@@ -182,14 +182,27 @@ export default function Settings() {
   const [ethInUse, setEthInUse] = useState<string[]>([]);
   const [ethSaved, setEthSaved] = useState(false);
   const [ethErr, setEthErr] = useState("");
-  const loadEthInUse = () => call<[string[], boolean]>("eth_rpcs_in_use").then((r) => setEthInUse(r[0])).catch(() => setEthInUse([]));
+  // The built-in servers, when the owner has given none: the box shows them so they can be
+  // seen, reordered or replaced. Saved unchanged, they stay "built in" and follow later releases.
+  const [ethBuiltIn, setEthBuiltIn] = useState<string[]>([]);
+  const loadEthInUse = () =>
+    call<[string[], boolean]>("eth_rpcs_in_use")
+      .then((r) => {
+        setEthInUse(r[0]);
+        if (!r[1]) {
+          setEthBuiltIn(r[0]);
+          setEthRpcs((cur) => (cur.trim() ? cur : r[0].join("\n")));
+        }
+      })
+      .catch(() => setEthInUse([]));
   useEffect(() => {
     void loadEthInUse();
   }, []);
   async function saveEthereum() {
     setEthErr("");
     if (!full) return;
-    const list = ethRpcs.split(/[\s,]+/).map((u) => u.trim()).filter(Boolean);
+    const typed = ethRpcs.split(/[\s,]+/).map((u) => u.trim()).filter(Boolean);
+    const list = typed.join("\n") === ethBuiltIn.join("\n") ? [] : typed;
     const merged: WalletSettings = { ...full, eth_rpcs: list };
     try {
       await call("save_settings", { settings: merged });
@@ -216,7 +229,7 @@ export default function Settings() {
         setAutoClaim(s.auto_first_claim !== false);
         setBtcNetwork(s.btc_network || "bitcoin");
         setEsploraUrl(s.esplora_url || "");
-        setEthRpcs((s.eth_rpcs ?? []).join("\n"));
+        if ((s.eth_rpcs ?? []).length > 0) setEthRpcs((s.eth_rpcs ?? []).join("\n"));
         setSaleUrl(s.sale_url || "");
       })
       .catch(() => {});
@@ -440,13 +453,15 @@ export default function Settings() {
             rows={4}
             value={ethRpcs}
             onChange={(e) => setEthRpcs(e.target.value)}
-            placeholder={"Leave empty to use the built-in servers"}
+            placeholder={"Empty uses the built-in servers"}
             spellCheck={false}
             style={{ width: "100%", fontFamily: "var(--zc-font-mono)", fontSize: "0.8rem" }}
           />
           <div style={{ fontSize: "0.76rem", opacity: 0.6, marginTop: "0.3rem" }}>
-            Your own list replaces the built-in one. Give at least two, from different providers, each <code>https://</code> or{" "}
-            <code>.onion</code>. A key from a provider such as Infura or Alchemy works and is not refused the way free servers are.
+            These are free public servers from different providers, asked in this order. Change the list to use your own:
+            give at least two, from different providers, each <code>https://</code> or <code>.onion</code>. A key from a
+            provider such as Infura or Alchemy works and is not refused the way free servers are. Empty the box and save
+            to go back to the built-in list.
             {ethInUse.length > 0 && (
               <>
                 {" "}In use now, in this order: {ethInUse.map((u) => u.replace(/^https?:\/\//, "").split("/")[0]).join(", ")}.

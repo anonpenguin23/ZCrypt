@@ -3,6 +3,19 @@ import { call, copySensitive, fmtAsset, HeldAsset, isWhitelisted, type RewardNot
 import { Icon, Sheet, Btn, shareFile, short } from "./ui";
 import { saveFile } from "../lib/api";
 import SettingsSheet from "./SettingsSheet";
+import { useAuth } from "./MobileApp";
+
+/** A row of the wallet's history, as far as the arrival notice needs it. */
+interface Arrival {
+  kind: string;
+  amount: number;
+  counterparty: string;
+  timestamp: number;
+  asset_id: string;
+  decimals: number;
+}
+/** The newest history row this phone has told its owner about (the wallet's own counter). */
+const SEEN_KEY = "zc-arrivals-seen";
 
 interface NodeStatus {
   connected: boolean;
@@ -42,6 +55,38 @@ export default function Home({ refreshTick, onSend, onReceive }: { refreshTick: 
   const pullRef = useRef<{ y0: number; on: boolean }>({ y0: 0, on: false });
   const wrap = useRef<HTMLDivElement>(null);
 
+  const { toast } = useAuth();
+  // Says so when funds have arrived: a payment found by a scan, or a deposit the bridge
+  // minted. It covers what came in while the app was closed too, on the next scan after it
+  // opens. A first run only notes where the history stands and announces nothing.
+  const announce = useCallback(
+    async (held: HeldAsset[]) => {
+      const rows = await call<Arrival[]>("get_history").catch(() => null);
+      if (!rows || rows.length === 0) return;
+      const newest = rows.reduce((m, r) => Math.max(m, r.timestamp), 0);
+      let last: number | null = null;
+      try {
+        const raw = localStorage.getItem(SEEN_KEY);
+        last = raw === null ? null : Number(raw);
+        localStorage.setItem(SEEN_KEY, String(newest));
+      } catch {
+        return; // nowhere to remember what was said: say nothing rather than repeat it
+      }
+      if (last === null || !Number.isFinite(last)) return;
+      const since = last;
+      const fresh = rows.filter(
+        (r) => r.timestamp > since && r.amount > 0 && ((r.kind === "receive" && r.counterparty === "incoming") || r.kind === "escrow")
+      );
+      for (const r of fresh.slice(0, 3)) {
+        const a = held.find((x) => x.asset_id === r.asset_id);
+        const unit = r.asset_id === "0" ? "ZCRYPT" : a?.ticker ?? "";
+        toast("Received", `+${fmtAsset(r.amount, a?.decimals ?? r.decimals)} ${unit}`.trim());
+      }
+      if (fresh.length > 3) toast("Received", `and ${fresh.length - 3} more. See History.`);
+    },
+    [toast]
+  );
+
   const loadLocal = useCallback(async () => {
     const [a, b, s] = await Promise.all([
       call<HeldAsset[]>("held_assets").catch(() => [] as HeldAsset[]),
@@ -49,13 +94,14 @@ export default function Home({ refreshTick, onSend, onReceive }: { refreshTick: 
       call<PendingSecret[]>("list_pending_secrets").catch(() => [] as PendingSecret[]),
     ]);
     setAssets(a);
+    void announce(a);
     setCoins(b.coin_count);
     if (b.scan_height !== undefined) setCursor(b.scan_height);
     setSecrets(s);
     call<{ reward_notice?: RewardNotice | null }>("wallet_health")
       .then((h) => setRewardNote(h.reward_notice ?? null))
       .catch(() => {});
-  }, []);
+  }, [announce]);
 
   useEffect(() => {
     call<string[]>("whitelisted_assets").then(setWhitelist).catch(() => {});

@@ -10304,7 +10304,22 @@ fn swap_redeem_btc_impl(btc: &str, payout_to: Option<&str>, progress: &dyn Fn(u8
     if want_total > MAX_COIN {
         return Err(format!("amount too large: max {} zBTC per redeem", MAX_COIN / 100_000_000));
     }
-    let leaves = chain::fetch_leaves(&url)?;
+    let mut leaves = chain::fetch_leaves(&url)?;
+    // One burn spends at most two coins. When the wallet holds the amount but spread over
+    // more, it merges them first, the way a send does; with less than the amount on chain
+    // the round below pays out what two coins hold, as before.
+    let (held, top_two) = {
+        let g = state.wallet.lock().unwrap();
+        let w = g.as_ref().ok_or("locked")?;
+        let mut vals = onchain_asset_values(w, &leaves, asset);
+        vals.sort_unstable_by(|a, b| b.cmp(a));
+        (vals.iter().sum::<u64>(), vals.iter().take(zcrypt_shield::N_IN).sum::<u64>())
+    };
+    if held >= want_total && top_two < want_total {
+        progress(0, "Merging your zBTC coins so one withdrawal can spend them");
+        ensure_spendable(asset, want_total, state)?;
+        leaves = chain::fetch_leaves(&url)?;
+    }
     let (idx, refund_acct, alice_key, coins, chosen, gas_i, gas_coin, round_value, preimage, lock) = with_wallet(state, |w| {
         let mut sel: Vec<usize> = w
             .coins
@@ -12304,6 +12319,7 @@ pub fn run() {
             bridge_retry_redeem_claim,
             usdt::usdt_info,
             usdt::eth_rpcs_in_use,
+            usdt::usdt_pinned_tokens,
             usdt::usdt_deposit_address,
             usdt::usdt_redeem,
             usdt::usdt_redeems,

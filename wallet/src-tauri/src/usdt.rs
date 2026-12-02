@@ -318,7 +318,15 @@ impl Bridge {
 /// Public Ethereum mainnet nodes run by different operators, asked after the release's own
 /// when one of those does not answer (a free endpoint refuses when it is busy). The wallet
 /// still needs two nodes that answer alike, and stops at any that disagrees.
-const ETH_MAINNET_FALLBACKS: [&str; 3] = ["https://ethereum-rpc.publicnode.com", "https://eth.merkle.io", "https://eth-mainnet.public.blastapi.io"];
+/// Checked on 2026-12-01 against every kind of request the wallet makes (code, calls, logs,
+/// storage, the finalized block): a node that refuses one of those does not belong here.
+const ETH_MAINNET_FALLBACKS: [&str; 5] = [
+    "https://ethereum-rpc.publicnode.com",
+    "https://mainnet.gateway.tenderly.co",
+    "https://rpc.mevblocker.io",
+    "https://eth.blockrazor.xyz",
+    "https://eth-mainnet.public.blastapi.io",
+];
 
 /// The Ethereum nodes this wallet asks, in order: the owner's list from Settings when there
 /// is one, and nothing else; otherwise the release's nodes followed by the public fallbacks
@@ -336,6 +344,23 @@ fn eth_rpcs_for(pin: &Pin, chosen: &[String]) -> Vec<String> {
         }
     }
     list
+}
+
+/// The tokens this build can take in from Ethereum, as `(ticker, symbol)`, read from the
+/// build's own settings with no request to any server. A screen draws their tile at once
+/// with this and fills in the address when the chain has answered.
+#[tauri::command]
+pub(crate) async fn usdt_pinned_tokens() -> R<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let doc = BUILTIN_PINS.map(str::trim).filter(|s| !s.is_empty()).and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    for entry in doc.as_ref().and_then(|d| d.as_object()).into_iter().flat_map(|m| m.values()) {
+        for t in parse_pin(entry).map(|p| p.tokens).unwrap_or_default() {
+            if !out.iter().any(|(k, _)| *k == t.ticker) {
+                out.push((t.ticker, t.symbol));
+            }
+        }
+    }
+    ok(out)
 }
 
 /// The Ethereum nodes in use, for the Settings screen: `(the list, whether it is the owner's own)`.
@@ -605,6 +630,10 @@ pub(crate) fn usdt_redeem_impl(amount: &str, to: &str, token: Option<&str>, stat
     }
     let _op = BridgeOpGuard::enter();
     let asset = t.asset;
+    // A withdrawal spends at most two coins. When the amount is spread over more, the wallet
+    // merges them first, the way a send does, so an amount within the balance is never
+    // refused for how the coins happen to be cut. Nothing is merged when two already cover it.
+    ensure_spendable(asset, want, state)?;
     let leaves = chain::fetch_leaves(&b.url)?;
     let tip = b.zc.height()?;
     let (idx, refund_acct, coins, chosen, gas_i, gas_coin, lock, payout_key) = with_wallet(state, |w| {
