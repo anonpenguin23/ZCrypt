@@ -66,13 +66,15 @@ pub fn compact_tx(raw: &[u8]) -> Vec<CompactShield> {
     shield_txs(raw).iter().map(compact).collect()
 }
 
-/// Group `tx_search` rows into compact blocks, ascending.
+/// Group `tx_search` rows into compact blocks, ascending. A row whose transaction failed at
+/// delivery (`code` not 0) adds nothing to its block.
 pub fn compact_blocks(txs: &[crate::node::IndexedTx]) -> Vec<CompactBlock> {
     let mut rows: Vec<&crate::node::IndexedTx> = txs.iter().collect();
     rows.sort_by_key(|t| (t.height, t.index));
     let mut out: Vec<CompactBlock> = Vec::new();
     for t in rows {
-        let shields = compact_tx(&t.tx);
+        // A transaction that failed at delivery adds no spends or outputs, but its block is kept.
+        let shields = t.shields();
         match out.last_mut() {
             Some(b) if b.height == t.height => b.shields.extend(shields),
             _ => out.push(CompactBlock {

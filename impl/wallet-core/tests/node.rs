@@ -96,7 +96,7 @@ fn tx_search_pages() {
         "a page holds at least one"
     );
     let json = format!(
-        r#"{{"result":{{"txs":[{{"height":"7","index":1,"tx":"{}"}},{{"height":"7","index":0,"tx":"{}"}}],"total_count":"12"}}}}"#,
+        r#"{{"result":{{"txs":[{{"height":"7","index":1,"tx":"{}","tx_result":{{"code":0}}}},{{"height":"7","index":0,"tx":"{}","tx_result":{{}}}}],"total_count":"12"}}}}"#,
         B64.encode([0x6A, 1]),
         B64.encode([0x58])
     );
@@ -107,6 +107,7 @@ fn tx_search_pages() {
         IndexedTx {
             height: 7,
             index: 1,
+            code: 0,
             tx: vec![0x6A, 1]
         }
     );
@@ -142,4 +143,33 @@ fn broadcast_is_accepted_only_when_check_and_block_pass() {
     assert!(matches!(parse_broadcast(block), Err(Error::NodeRefused(m)) if m.contains("anchor")));
     let rpc = r#"{"error":{"code":-32603,"message":"Internal error","data":"tx too large"}}"#;
     assert!(matches!(parse_broadcast(rpc), Err(Error::NodeRefused(m)) if m == "tx too large"));
+}
+
+#[test]
+fn tx_search_rows_carry_their_result_code() {
+    let row = |result: &str| {
+        format!(
+            r#"{{"result":{{"txs":[{{"height":"7","index":0,"tx":"{}"{result}}}],"total_count":"1"}}}}"#,
+            B64.encode([0x58])
+        )
+    };
+    let failed = parse_tx_search(&row(r#","tx_result":{"code":11,"log":"anchor"}"#)).unwrap();
+    assert_eq!(failed.txs[0].code, 11);
+    assert!(!failed.txs[0].landed() && failed.txs[0].shields().is_empty());
+    assert!(parse_tx_search(&row(r#","tx_result":{"code":0}"#))
+        .unwrap()
+        .txs[0]
+        .landed());
+    assert!(parse_tx_search(&row(r#","tx_result":{}"#)).unwrap().txs[0].landed());
+    // A row with no result, or a code that is no code, is refused rather than taken as landed.
+    for bad in [
+        "",
+        r#","tx_result":{"code":-1}"#,
+        r#","tx_result":{"code":"0"}"#,
+    ] {
+        assert!(
+            matches!(parse_tx_search(&row(bad)), Err(Error::Node(_))),
+            "{bad}"
+        );
+    }
 }

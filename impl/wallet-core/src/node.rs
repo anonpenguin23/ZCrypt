@@ -61,7 +61,27 @@ impl NodeStatus {
 pub struct IndexedTx {
     pub height: u64,
     pub index: u32,
+    /// The result code of the transaction's execution in its block: 0 when it applied. The node
+    /// does not filter transactions that fail at delivery, so they sit in their block beside the
+    /// ones that landed, and none of what they carry (outputs, spends) happened.
+    pub code: u32,
     pub tx: Vec<u8>,
+}
+
+impl IndexedTx {
+    /// Whether the transaction applied (`code` 0).
+    pub fn landed(&self) -> bool {
+        self.code == 0
+    }
+
+    /// The compact spends of a transaction that landed; none for one that failed at delivery.
+    pub fn shields(&self) -> Vec<crate::scan::CompactShield> {
+        if self.landed() {
+            crate::scan::compact_tx(&self.tx)
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// A `tx_search` page.
@@ -212,7 +232,21 @@ pub fn parse_tx_search(json: &str) -> Result<TxSearchPage, Error> {
         let tx = B64
             .decode(tx)
             .map_err(|e| node(&format!("tx_search: {e}")))?;
-        txs.push(IndexedTx { height, index, tx });
+        // CometBFT always carries the execution result; a missing `code` is proto3's 0.
+        let result = t["tx_result"]
+            .as_object()
+            .ok_or_else(|| node("tx_search: a tx without result"))?;
+        let code = result
+            .get("code")
+            .map_or(Some(0), Value::as_u64)
+            .and_then(|c| u32::try_from(c).ok())
+            .ok_or_else(|| node("tx_search: a tx with a bad result code"))?;
+        txs.push(IndexedTx {
+            height,
+            index,
+            code,
+            tx,
+        });
     }
     Ok(TxSearchPage { total, txs })
 }

@@ -548,3 +548,42 @@ fn a_store_belongs_to_the_account_that_first_used_it() {
     legacy.check_account(&alice).unwrap();
     assert_eq!(legacy.account, Some(alice.address()));
 }
+
+/// CometBFT's `tx_search` returns every transaction of a block, those that failed at delivery
+/// too. A spend that failed spent nothing and paid nobody.
+#[test]
+fn a_transaction_that_failed_at_delivery_is_not_scanned() {
+    use base64::Engine;
+    let alice = Keys::from_mnemonic(ALICE, "").unwrap();
+    let bob = Keys::from_mnemonic(BOB, "").unwrap();
+    let mut alice_store = CoinStore::new(&status(), CHAIN_ID);
+    let mut bob_store = CoinStore::new(&status(), CHAIN_ID);
+    let (funded, shield) = funding(&alice.address(), 5 * ATOMIC);
+    scan::scan(&alice, &mut alice_store, &[block(3, vec![shield])], 4).unwrap();
+    let plan = plan_transfer(&alice_store, &bob.address(), 1_500_000).unwrap();
+    let proved =
+        prove_transfer(&alice, &mut alice_store, &plan, &pool(&[funded]), CHAIN_ID).unwrap();
+
+    let page = |code: u32| {
+        let tx = base64::engine::general_purpose::STANDARD.encode(&proved.tx);
+        let json = format!(
+            r#"{{"result":{{"txs":[{{"height":"7","index":0,"tx":"{tx}","tx_result":{{"code":{code}}}}}],"total_count":"1"}}}}"#
+        );
+        zcrypt_wallet_core::node::parse_tx_search(&json).unwrap()
+    };
+
+    let failed = scan::compact_blocks(&page(11).txs);
+    assert_eq!(failed.len(), 1, "the block is still reported");
+    assert!(failed[0].shields.is_empty());
+    let got = scan::scan(&bob, &mut bob_store, &failed, 8).unwrap();
+    assert!(got.received.is_empty());
+    assert_eq!(bob_store.balance().spendable, 0);
+    let mut alice_again = alice_store.clone();
+    let got = scan::scan(&alice, &mut alice_again, &failed, 8).unwrap();
+    assert_eq!(got.spent, 0, "the input is still unspent");
+
+    let landed = scan::compact_blocks(&page(0).txs);
+    assert_eq!(landed[0].shields.len(), compact_tx(&proved.tx).len());
+    let got = scan::scan(&bob, &mut bob_store, &landed, 8).unwrap();
+    assert_eq!(got.received, vec![(7, 1_500_000)]);
+}
