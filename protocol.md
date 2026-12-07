@@ -142,10 +142,9 @@ swap is atomic but not yet private (committed-value swaps are the planned fix; t
 wallet already uses fresh stealth keys per swap so the parties are not their
 payment addresses).
 
-Bridge status: protocol proven live in both directions against regtest;
-mainnet-Bitcoin hardening (watcher, confirmations, fee estimation, staggered
-timelocks, distributed custody) is specced but not shipped, and production
-builds keep the bridge off.
+Bridge status: launching on mainnet (see `chain/LAUNCH.md` §5), and the wallet's Bridge tab uses it. It has
+two accepted risks, listed in the same section: one hot reserve key (no
+multisig or HSM custody yet) and one operator daemon that settles redeems.
 
 ## Chain identity and genesis
 

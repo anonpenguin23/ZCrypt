@@ -77,8 +77,10 @@ wallet's cross-chain swap screens are not ported.
 
 ## Privacy model of the wallet (what leaves this machine)
 
-- Node RPC goes through Tor by default and fails closed. Queries, broadcasts and bridge
-  traffic each use a separate Tor circuit (distinct SOCKS credentials per class).
+- Tor is off by default, so a fresh install reaches `https://rpc.zcrypt.network` directly.
+  With Tor turned on in Settings, node RPC goes through Tor and fails closed, and queries,
+  broadcasts and bridge traffic each use a separate Tor circuit (distinct SOCKS credentials
+  per class).
 - A remote node must be `https://` or a `.onion`; plain `http://` is accepted only for a
   node on this machine.
 - The wallet downloads blocks and leaves and trial-decrypts locally. It never asks the
@@ -185,7 +187,9 @@ in Files). A `.zcrypt` file opened with the app (AirDrop, Files, Mail) is credit
 Receive. The prover self-test is behind the `selftest-on-launch` feature and writes
 `Documents/selftest.json`.
 
-Not yet: Android, a `zcrypt:` URL scheme, push notifications.
+Android: the Tauri Android project is in `src-tauri/gen/android`.
+
+Not yet: a `zcrypt:` URL scheme, push notifications.
 
 ## Signing and notarization (macOS)
 
