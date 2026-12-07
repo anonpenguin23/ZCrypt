@@ -126,8 +126,9 @@ each is a promise someone must be able to verify:
 
 ## Network layer
 
-The wallet routes node RPC and Esplora traffic through Tor by default (hostnames are
-resolved inside Tor) and fails closed if the proxy is missing or misconfigured. A
+Tor is off by default. With it turned on in Settings, the wallet routes node RPC and
+Esplora traffic through Tor (hostnames are resolved inside Tor) and fails closed if the
+proxy is missing or misconfigured. A
 direct bitcoind RPC connection (the operator and regtest setups) is not Tor-routed by
 design. Spent detection is local, from downloaded blocks: the wallet never asks a node
 about its nullifiers. One honest edge remains: the node RPC is plain HTTP unless you

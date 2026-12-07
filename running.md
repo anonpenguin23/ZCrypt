@@ -307,7 +307,7 @@ transactions in which even the input count is unobservable.
 - **Metadata at the edges.** The public nullifier set reveals *that* spends happen
   (inherent to double-spend prevention); staking, claims, mints, bridge escrows and
   swaps are transparent and name the key they act for; and a node sees the submitter's
-  IP unless the wallet's Tor routing (on by default) is enabled.
+  IP unless the wallet's Tor routing (off by default) is turned on.
 - **Anonymity grows with adoption.** The pool is as large as the coins that exist, so
   early on the crowd is small.
 - **Validator economics are real.** Bonding **pledges real shielded coins** (spent into
