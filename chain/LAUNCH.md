@@ -111,8 +111,9 @@ Block rewards flow only to BONDED validators, and a bond names a reward address.
 The genesis CometBFT validator produces blocks but earns nothing until bonded.
 
 1. Wallet: install / open, Settings, set Consensus Node to `https://rpc.yourdomain`.
-   The wallet routes via Tor by default (fails closed): either run a local Tor
-   daemon (port 9050) or toggle Tor off in Settings for your own trusted RPC.
+   Tor is off by default: the wallet talks to your RPC directly. To route it via
+   Tor, turn Tor on in Settings (the wallet then fails closed and needs a local
+   Tor daemon on port 9050).
 2. Restore the FOUNDATION mnemonic into the wallet (trusted machine). Rewards tab
    shows 50,000 claimable (the liquid tranche). Claim it: you now hold spendable
    shielded ZCRYPT and the explorer shows `50k claimed`.
