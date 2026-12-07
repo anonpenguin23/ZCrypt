@@ -242,9 +242,6 @@ mod tests {
         crate::commit(v, &core::array::from_fn(|i| b.wrapping_add(i as u64)), &[0u64; 8])
     }
 
-    /// After EVERY append the cached layers must equal a full rebuild, and every leaf's
-    /// authentication path must still recompute to the root. Sizes cross the odd/even and
-    /// power-of-two boundaries where a node's right child flips from empty to real.
     #[test]
     fn shr_is_the_shift_and_zero_past_the_word() {
         for k in 0..=DEPTH {
@@ -255,6 +252,9 @@ mod tests {
         }
     }
 
+    /// After EVERY append the cached layers must equal a full rebuild, and every leaf's
+    /// authentication path must still recompute to the root. Sizes cross the odd/even and
+    /// power-of-two boundaries where a node's right child flips from empty to real.
     #[test]
     fn incremental_layers_match_the_rebuild_reference() {
         let mut t = CommitmentTree::new();
