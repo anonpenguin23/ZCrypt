@@ -24,7 +24,7 @@ as JSON.
 
 | Item | What it does |
 |---|---|
-| `keys::Keys::from_mnemonic(phrase, passphrase)` | The account of a BIP-39 phrase (12 to 24 words): `seed_from_mnemonic`, then `Account::from_seed`. This is the derivation `wallet/src-tauri` uses, so the same phrase opens the same coins (pinned in `tests/known_answers.rs`). |
+| `keys::Keys::from_mnemonic(phrase, passphrase)` | The account of a BIP-39 phrase (12 to 24 words): `seed_from_mnemonic`, then `Account::from_seed`. This is the derivation `wallet/src-tauri` uses, so the same phrase gives the same receive and change addresses (pinned in `tests/known_answers.rs`). The `ZC-RXSTEALTH` receive sub-accounts of that wallet are not scanned yet. |
 | `keys::Keys::from_bip39_seed(&[u8; 64])` | The same, from the 64-byte BIP-39 seed. |
 | `Keys::address()` | The reusable receive address, `zc1…`, 2,008 characters. |
 | `Keys::change_address(i)` | The one-time address of change sub-account `i` (`Account::stealth(i)`). |

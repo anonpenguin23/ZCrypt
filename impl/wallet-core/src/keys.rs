@@ -3,8 +3,10 @@
 //! The protocol's own derivation, called rather than re-implemented: BIP-39 seed (64 bytes) ->
 //! `SHA3("ZC-SEED", seed)` -> the account seed, from which `zcrypt_core` derives the spend secret,
 //! the ML-KEM-768 key pair and the `zc1…` address. It is what the desktop and phone wallet
-//! (`wallet/src-tauri`) does on create, restore and unlock, so the same phrase opens the same coins
-//! in every wallet that links this crate. There is one account per phrase and no account index.
+//! (`wallet/src-tauri`) does on create, restore and unlock, so the same phrase has the same
+//! receive address and the same change addresses in every wallet that links this crate. The core scans those; the
+//! receive sub-accounts `ZC-RXSTEALTH` that `wallet/src-tauri` also scans are not scanned here yet.
+//! There is one account per phrase and no account index.
 //!
 //! Change goes to HD stealth sub-accounts `stealth(i)` of the same seed, so the phrase restores
 //! change too. Randomly seeded stealth accounts (which the phrase cannot restore) are never used.
