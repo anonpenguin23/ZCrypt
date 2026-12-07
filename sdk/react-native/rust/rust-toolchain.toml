@@ -1,0 +1,7 @@
+# Stable Rust, like CI's "Wallet core (stable Rust)" job, with the phone targets the module
+# ships: Android arm64 phones and the x86_64 emulator, iOS devices and the arm64 simulator.
+# 32-bit targets are not built by this SDK.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]
+targets = ["aarch64-linux-android", "x86_64-linux-android", "aarch64-apple-ios", "aarch64-apple-ios-sim"]

@@ -1,0 +1,51 @@
+[package]
+name = "zcrypt-react-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The native half of react-native-zcrypt: uniffi exports of zcrypt-wallet-core for the iOS and Android module. A session object that holds one account's keys, its coin store, the plan under review, the proved transfer and the commitment-tree leaves. No I/O."
+
+[lib]
+name = "zcrypt_react_native"
+# cdylib: Android loads it through JNA; staticlib: the iOS xcframework links it; lib: the tests.
+crate-type = ["cdylib", "staticlib", "lib"]
+
+# uniffi-bindgen generates the Swift and Kotlin bindings from the built library. It is its own
+# package so building it for the host compiles only uniffi, not the prover; one lockfile pins the
+# same uniffi for both. This is a workspace of its own, not a member of impl/: the phone targets
+# build on stable Rust, and impl/Cargo.lock stays the node's.
+[workspace]
+members = ["uniffi-bindgen"]
+
+[dependencies]
+zcrypt-wallet-core = { path = "../../../impl/wallet-core" }
+uniffi = "=0.32.2"
+thiserror = "2"
+zeroize = "1"
+serde_json = "1"
+
+[dev-dependencies]
+zcrypt-core = { path = "../../../impl/core", default-features = false }
+bip39 = "2.2"
+base64 = "0.22"
+hex = "0.4"
+
+# The same vendored p3-util as impl/ (a [patch] applies only at the root of a build).
+[patch.crates-io]
+p3-util = { path = "../../../impl/vendor/p3-util" }
+
+[profile.release]
+# One proof is seconds of field arithmetic: optimise fully, and keep panics catchable (uniffi
+# turns a panic into a thrown error instead of killing the app). Symbols stay, because
+# uniffi-bindgen reads the bindings' metadata from the library's exported symbols.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "debuginfo"
+
+# A STARK proof at opt-level 0 takes minutes; the tests prove one.
+[profile.dev]
+opt-level = 3
+[profile.test]
+opt-level = 3

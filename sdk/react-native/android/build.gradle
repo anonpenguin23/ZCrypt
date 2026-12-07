@@ -1,0 +1,35 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'io.zcrypt.reactnative'
+version = '0.1.0'
+
+// The Rust library and its Kotlin bindings, built by `scripts/build-rust.mjs android` and shipped
+// in the npm package. Only 64-bit ABIs (arm64-v8a, x86_64): zcrypt-shield does not compile for
+// 32-bit targets. On a 32-bit device the module reports `supported: false`.
+def generated = file("generated")
+if (!new File(generated, "kotlin").isDirectory()) {
+  throw new GradleException("react-native-zcrypt: android/generated is missing; run `npm run build:android` in the package (see its README)")
+}
+
+android {
+  namespace "io.zcrypt.reactnative"
+  defaultConfig {
+    versionCode 1
+    versionName '0.1.0'
+    consumerProguardFiles 'proguard-rules.pro'
+  }
+  sourceSets {
+    main {
+      java.srcDirs += new File(generated, "kotlin")
+      jniLibs.srcDirs += new File(generated, "jniLibs")
+    }
+  }
+}
+
+dependencies {
+  // uniffi's Kotlin bindings load the library and call it through JNA.
+  implementation "net.java.dev.jna:jna:5.17.0@aar"
+}

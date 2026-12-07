@@ -1,0 +1,55 @@
+{
+  "name": "react-native-zcrypt",
+  "version": "0.1.0",
+  "description": "Private ZCRYPT payments for React Native: the ZCrypt wallet core on iOS and Android, with a typed TypeScript API.",
+  "author": "ZCrypt contributors",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/echelonlabsresearch/ZCrypt.git",
+    "directory": "sdk/react-native"
+  },
+  "keywords": [
+    "react-native",
+    "expo",
+    "zcrypt",
+    "wallet",
+    "privacy",
+    "post-quantum"
+  ],
+  "main": "build/index.js",
+  "types": "build/index.d.ts",
+  "react-native": "src/index.ts",
+  "files": [
+    "build",
+    "src",
+    "!src/__tests__",
+    "expo-module.config.json",
+    "android/build.gradle",
+    "android/proguard-rules.pro",
+    "android/src",
+    "android/generated",
+    "ios/*.swift",
+    "ios/*.podspec",
+    "ios/PrivacyInfo.xcprivacy",
+    "ios/Generated",
+    "ios/ZcryptReactNative.xcframework"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build:android": "node scripts/build-rust.mjs android",
+    "build:ios": "node scripts/build-rust.mjs ios",
+    "prepack": "node scripts/build-rust.mjs check && npm run build"
+  },
+  "peerDependencies": {
+    "expo": ">=52.0.0",
+    "react-native": "*"
+  },
+  "devDependencies": {
+    "expo": "~55.0.31",
+    "react-native": "0.83.10",
+    "typescript": "~5.9.2",
+    "vitest": "^3.2.4"
+  }
+}

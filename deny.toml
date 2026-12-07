@@ -64,6 +64,8 @@ allow = [
     "MITNFA",
 ]
 confidence-threshold = 0.8
+# Crates marked `publish = false` (the React Native SDK's native half) need no licence expression.
+private = { ignore = true }
 exceptions = []
 
 [[licenses.clarify]]

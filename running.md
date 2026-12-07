@@ -282,6 +282,7 @@ chain/                    Docker consensus stacks
   docker/                       Dockerfile(s) + CometBFT entrypoints + Caddyfile
   e2e/run-all.sh                full live end-to-end
 deny.toml                 cargo-deny policy (advisories, licenses, sources)
+sdk/react-native/         React Native SDK over wallet-core (uniffi native module, TypeScript API)
 wallet/                   Tauri + React desktop wallet
 protocol.md                 Protocol tour
 security.md               Security & threat model

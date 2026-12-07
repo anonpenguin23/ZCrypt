@@ -1,0 +1,7 @@
+node_modules/
+build/
+# Native outputs of scripts/build-rust.mjs: shipped in the npm package, never committed.
+android/generated/
+android/build/
+ios/Generated/
+ios/ZcryptReactNative.xcframework/

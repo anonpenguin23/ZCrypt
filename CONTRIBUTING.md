@@ -13,7 +13,7 @@ Open your pull request against `testnet`.
 
 ## Before you open a pull request
 
-There are two Cargo projects, `impl/` and `wallet/src-tauri/`, each with its own lockfile and a date-pinned nightly. CI runs every cargo command with `--locked`.
+There are two Cargo projects, `impl/` and `wallet/src-tauri/`, each with its own lockfile and a date-pinned nightly. The React Native SDK adds a third, `sdk/react-native/rust/`, on stable Rust. CI runs every cargo command with `--locked`.
 
 ```bash
 cd impl
@@ -26,6 +26,10 @@ cargo +stable test --locked -p zcrypt-wallet-core   # the wallet core also build
 cd wallet
 npm ci && npx tsc --noEmit && npm run build
 cd src-tauri && cargo test --locked
+
+cd sdk/react-native   # from the repository root, when you change the SDK or the wallet core
+npm ci && npm run typecheck && npm test
+cd rust && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings
 ```
 
 The tests generate real STARK proofs, so they take minutes. Clippy runs with `-D warnings` and an allow list of the lint classes already in the tree (`CLIPPY_BASELINE` in `.github/workflows/ci.yml`). A new lint class fails the build.

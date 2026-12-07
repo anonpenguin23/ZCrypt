@@ -1,0 +1,9 @@
+[package]
+name = "uniffi-bindgen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "uniffi's binding generator at the uniffi version zcrypt-react-native is built with."
+
+[dependencies]
+uniffi = { version = "=0.32.2", features = ["cli"] }

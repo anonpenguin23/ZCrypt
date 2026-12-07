@@ -10,6 +10,8 @@
 #   * the wallet frontend build + backend tests;
 #   * the wallet core library (impl/wallet-core) built, tested and linted on STABLE Rust, which
 #     proves it and the zcrypt-core/zcrypt-shield code under it need no nightly feature;
+#   * the React Native SDK (sdk/react-native): its Rust session tests and clippy on stable Rust,
+#     and its TypeScript typecheck, tests and build;
 #   * the Lean proofs in formal/: every proof is machine-checked again, and an axiom audit
 #     fails the build on an unfinished proof or a new axiom.
 # A newer push to the same branch or pull request cancels the run it replaces. Runs on
@@ -192,6 +194,36 @@ jobs:
         working-directory: impl
         run: cargo +stable clippy -p zcrypt-wallet-core --all-targets --locked -- -D warnings $CLIPPY_BASELINE
 
+  react-native-sdk:
+    name: React Native SDK (sdk/react-native)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # sdk/react-native/rust/rust-toolchain.toml pins stable Rust; rustup installs it on the
+      # first cargo call. The phone builds need the NDK or Xcode and are not run here.
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: sdk/react-native/rust
+          shared-key: react-native-sdk
+      - name: Rust tests (the session, with a real proof)
+        working-directory: sdk/react-native/rust
+        run: cargo test --locked
+      - name: Clippy
+        working-directory: sdk/react-native/rust
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 20
+      - name: TypeScript typecheck, tests and build
+        working-directory: sdk/react-native
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck
+          npm test
+          npm run build
+
   supply-chain:
     name: Supply chain (audit, deny, npm audit)
     runs-on: ubuntu-latest
@@ -216,6 +248,12 @@ jobs:
       - name: cargo deny (wallet)
         working-directory: wallet/src-tauri
         run: cargo deny --config ../../deny.toml --locked check
+      - name: cargo audit (react-native sdk)
+        working-directory: sdk/react-native/rust
+        run: cargo audit --deny unsound --deny yanked
+      - name: cargo deny (react-native sdk)
+        working-directory: sdk/react-native/rust
+        run: cargo deny --config ../../../deny.toml --locked check
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 20
