@@ -113,7 +113,8 @@ impl CommitmentTree {
     /// right child was previously absent was folded against `empty[k]`; recomputing it here is
     /// what folds in the newly arrived sibling.
     pub fn append(&mut self, c: Commitment) -> Result<usize, AppendError> {
-        if self.layers[0].len() >= (1usize << DEPTH) {
+        // In u64: `1usize << 62` does not compile where usize is 32 bits (wasm32, armv7).
+        if self.layers[0].len() as u64 >= 1u64 << DEPTH {
             return Err(AppendError::Full);
         }
         if !self.seen.insert(c) {
@@ -122,7 +123,7 @@ impl CommitmentTree {
         let idx = self.layers[0].len();
         self.layers[0].push(c);
         for k in 0..DEPTH {
-            let j = idx >> (k + 1); // index in layer k+1 whose subtree contains `idx`
+            let j = shr(idx, k + 1); // index in layer k+1 whose subtree contains `idx`
             let left = self.layers[k][2 * j];
             let right = self.layers[k].get(2 * j + 1).copied().unwrap_or(self.empty[k]);
             let node = compress2(&left, &right);
@@ -154,12 +155,20 @@ impl CommitmentTree {
         let mut siblings = Vec::with_capacity(DEPTH);
         let mut dirs = Vec::with_capacity(DEPTH);
         for k in 0..DEPTH {
-            let pos = idx >> k; // this node's index within layer k
+            let pos = shr(idx, k); // this node's index within layer k
             siblings.push(self.layers[k].get(pos ^ 1).copied().unwrap_or(self.empty[k]));
             dirs.push(pos & 1 == 1);
         }
         Some((siblings, dirs))
     }
+}
+
+/// `x >> n`, and 0 once `n` reaches the width of `usize`. On a 64-bit target `n` never does
+/// (it is at most `DEPTH` = 62) and this is the plain shift. On a 32-bit target every index is
+/// below 2^32, so its ancestors at level 32 and up are node 0, which is what this returns; a
+/// plain `>>` by 32 or more panics in a debug build and shifts by `n % 32` in a release build.
+fn shr(x: usize, n: usize) -> usize {
+    u32::try_from(n).ok().and_then(|n| x.checked_shr(n)).unwrap_or(0)
 }
 
 /// Recompute a root from a leaf and its authentication path — the same
@@ -231,6 +240,16 @@ mod tests {
     // A tree leaf is just an opaque commitment; ownership/pk is irrelevant here.
     fn commit(v: u64, b: u64) -> Commitment {
         crate::commit(v, &core::array::from_fn(|i| b.wrapping_add(i as u64)), &[0u64; 8])
+    }
+
+    #[test]
+    fn shr_is_the_shift_and_zero_past_the_word() {
+        for k in 0..=DEPTH {
+            for x in [0usize, 1, 2, 3, 1023, usize::MAX] {
+                let want = if k < usize::BITS as usize { x >> k } else { 0 };
+                assert_eq!(shr(x, k), want, "{x} >> {k}");
+            }
+        }
     }
 
     /// After EVERY append the cached layers must equal a full rebuild, and every leaf's
