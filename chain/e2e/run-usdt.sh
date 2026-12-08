@@ -19,6 +19,8 @@ say() { printf '\n\033[1;36m== %s ==\033[0m\n' "$*"; }
 
 command -v anvil >/dev/null || { echo "anvil is not installed (https://getfoundry.sh)"; exit 1; }
 export ZCRYPT_BROADCAST_JITTER=0
+# The 3-node devnet runs on its own chain id (docker-compose.3node.yml); the drivers bind their txs to it.
+export ZCRYPT_CHAIN_ID=zcrypt-devnet-1
 
 say "Build the driver, the sidecar and the admin tool (release)"
 ( cd "$IMPL_DIR" && cargo build --release --locked -p zcrypt-bridge --bin usdt_bridge_3node --bin usdt_sidecar --bin usdt_admin )

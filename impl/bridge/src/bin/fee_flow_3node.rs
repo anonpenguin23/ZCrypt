@@ -40,7 +40,7 @@ fn bond_tx(sk: &ed25519_dalek::SigningKey, stake: u64, reward: [u8; 32], commiss
     let pk = sk.verifying_key().to_bytes();
     let mut msg = Vec::new();
     msg.extend_from_slice(b"ZCRYPT-BOND-v1");
-    msg.extend_from_slice(swap::CHAIN);
+    msg.extend_from_slice(swap::chain_id());
     msg.extend_from_slice(&pk);
     msg.extend_from_slice(&stake.to_le_bytes());
     msg.extend_from_slice(&reward);
@@ -66,7 +66,7 @@ fn delegate_tx(sk: &ed25519_dalek::SigningKey, target: &[u8], stake: u64, reward
     let pk = sk.verifying_key().to_bytes();
     let mut msg = Vec::new();
     msg.extend_from_slice(b"ZCRYPT-DELEGATE-v1");
-    msg.extend_from_slice(swap::CHAIN);
+    msg.extend_from_slice(swap::chain_id());
     msg.extend_from_slice(&pk);
     msg.extend_from_slice(target);
     msg.extend_from_slice(&stake.to_le_bytes());
@@ -99,7 +99,7 @@ fn unbond_tx(sk: &ed25519_dalek::SigningKey, nonce: u64) -> Vec<u8> {
     let pk = sk.verifying_key().to_bytes();
     let mut msg = Vec::new();
     msg.extend_from_slice(b"ZCRYPT-UNBOND-v1");
-    msg.extend_from_slice(swap::CHAIN);
+    msg.extend_from_slice(swap::chain_id());
     msg.extend_from_slice(&pk);
     msg.extend_from_slice(&nonce.to_le_bytes());
     let sig = sk.sign(&msg);

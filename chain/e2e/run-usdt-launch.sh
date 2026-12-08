@@ -24,6 +24,8 @@ fail() { echo "FAIL: $*"; exit 1; }
 
 command -v anvil >/dev/null && command -v cast >/dev/null || fail "anvil and cast are not installed (https://getfoundry.sh)"
 export ZCRYPT_BROADCAST_JITTER=0
+# The 3-node devnet runs on its own chain id (docker-compose.3node.yml); the drivers bind their txs to it.
+export ZCRYPT_CHAIN_ID=zcrypt-devnet-1
 
 say "Build the tools (release)"
 ( cd "$IMPL_DIR" && cargo build --release --locked -p zcrypt-bridge --bin usdt_bridge_3node --bin usdt_sidecar --bin usdt_admin )
@@ -75,7 +77,7 @@ say "The operator fills in one settings file"
 echo "$DEV_KEY" > "$WORK/deployer.hex"
 cat > "$WORK/launch.env" <<EOF
 ZC_URL=${N[0]}
-ZC_CHAIN_ID=zcrypt-1
+ZC_CHAIN_ID=zcrypt-devnet-1
 ETH_URL=$ETH
 ETH_CHAIN_ID=$ETH_CHAIN
 ETH_WITNESS_URLS=

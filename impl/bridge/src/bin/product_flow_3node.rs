@@ -99,7 +99,7 @@ fn bond_tx(
     let pk = sk.verifying_key().to_bytes();
     let mut msg = Vec::new();
     msg.extend_from_slice(b"ZCRYPT-BOND-v1");
-    msg.extend_from_slice(swap::CHAIN);
+    msg.extend_from_slice(swap::chain_id());
     msg.extend_from_slice(&pk);
     msg.extend_from_slice(&stake.to_le_bytes());
     msg.extend_from_slice(&reward);
@@ -124,7 +124,7 @@ fn unbond_tx(sk: &ed25519_dalek::SigningKey, nonce: u64) -> Vec<u8> {
     let pk = sk.verifying_key().to_bytes();
     let mut msg = Vec::new();
     msg.extend_from_slice(b"ZCRYPT-UNBOND-v1");
-    msg.extend_from_slice(swap::CHAIN);
+    msg.extend_from_slice(swap::chain_id());
     msg.extend_from_slice(&pk);
     msg.extend_from_slice(&nonce.to_le_bytes()); // replay-protection nonce
     let sig = sk.sign(&msg);
@@ -149,7 +149,7 @@ fn delegate_tx(
     let pk = sk.verifying_key().to_bytes();
     let mut msg = Vec::new();
     msg.extend_from_slice(b"ZCRYPT-DELEGATE-v1");
-    msg.extend_from_slice(swap::CHAIN);
+    msg.extend_from_slice(swap::chain_id());
     msg.extend_from_slice(&pk);
     msg.extend_from_slice(target);
     msg.extend_from_slice(&stake.to_le_bytes());
@@ -172,7 +172,7 @@ fn undelegate_tx(sk: &ed25519_dalek::SigningKey, target: &[u8], nonce: u64) -> V
     let pk = sk.verifying_key().to_bytes();
     let mut msg = Vec::new();
     msg.extend_from_slice(b"ZCRYPT-UNDELEGATE-v1");
-    msg.extend_from_slice(swap::CHAIN);
+    msg.extend_from_slice(swap::chain_id());
     msg.extend_from_slice(&pk);
     msg.extend_from_slice(target);
     msg.extend_from_slice(&nonce.to_le_bytes()); // replay-protection nonce
@@ -282,7 +282,7 @@ fn main() {
     let (gold_blind, gold_open) =
         zcrypt_core::htlc_shield::CoinOpening::create(&alice.normal_address(), 500_000, gold).expect("gold opening");
     let gold_msg = zcrypt_core::mint_auth::mint_message(
-        swap::CHAIN,
+        swap::chain_id(),
         gold,
         500_000,
         &lock,

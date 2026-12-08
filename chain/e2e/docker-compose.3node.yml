@@ -73,7 +73,7 @@ services:
     container_name: zcrypt-cometbft-init
     user: "0"
     environment:
-      CHAIN_ID: zcrypt-1
+      CHAIN_ID: zcrypt-devnet-1
       # Baked into genesis app_state so a published genesis.json fully describes the chain.
       ZCRYPT_FOUNDATION_ADDR: ${ZCRYPT_FOUNDATION_ADDR:-}
       # zBTC is bound to its reserve pubkey IN GENESIS (`zbtc_reserve_pk`); a running chain

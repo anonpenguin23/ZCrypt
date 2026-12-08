@@ -51,8 +51,8 @@ match. These are already set to `zcrypt-1` in the repo (verify before building):
 * Proofs bind a 5-limb hash of the chain id and staking signatures bind the full id, so
   a transaction for one id is invalid on any other.
 
-The devnet stack keeps its own id (`e2e/docker-compose.3node.yml`) so a test chain
-never collides with mainnet.
+The devnet stack keeps its own id, `zcrypt-devnet-1` (`e2e/docker-compose.3node.yml`), so a test chain
+never collides with mainnet. The e2e drivers read it from `ZCRYPT_CHAIN_ID`, which the scripts in `chain/e2e/` set.
 
 ## 3. VPS bring-up
 

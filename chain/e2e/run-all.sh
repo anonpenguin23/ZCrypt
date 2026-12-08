@@ -27,6 +27,8 @@ say() { printf '\n\033[1;36m== %s ==\033[0m\n' "$*"; }
 # The drivers broadcast hundreds of txs; the library's privacy jitter (250 to 2500 ms before
 # each broadcast) is switched off for them.
 export ZCRYPT_BROADCAST_JITTER=0
+# The 3-node devnet runs on its own chain id (docker-compose.3node.yml); the drivers bind their txs to it.
+export ZCRYPT_CHAIN_ID=zcrypt-devnet-1
 
 say "0/7  Build the RPC test drivers (release)"
 ( cd "$IMPL_DIR" && cargo build --release --locked -p zcrypt-bridge \

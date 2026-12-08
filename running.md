@@ -91,7 +91,7 @@ the `app_hash`, so every node agrees on exactly who may produce blocks.
 
 ### 1. Start (or scale) a validator network
 
-The bundled **3-validator** stack reaches consensus over the same state machine:
+The bundled **3-validator** stack runs on its own chain id, `zcrypt-devnet-1`, not the mainnet `zcrypt-1`; wallets and drivers pointed at it must bind to that id. It reaches consensus over the same state machine:
 
 ```bash
 cd chain
